@@ -18,6 +18,8 @@ END $$;
 UPDATE public.platform_settings SET value = '"legacy"'::jsonb, updated_at = now() WHERE key = 'franchise_surplus_mode' AND value = '"grid"'::jsonb;
 
 -- 2) Seuils de bascule : restauration exacte des valeurs prod (2/12/2026).
+--    Si la date d'effet était future, pricing_plans n'a pas été modifié : les UPDATE sont des no-op,
+--    le contrôle exige quand même 250 000 / 1 000 000.
 UPDATE public.pricing_plans SET switch_threshold = 250000, updated_at = now()
 WHERE code = 'FREE' AND switch_threshold = 300000;
 UPDATE public.pricing_plans SET switch_threshold = 1000000, updated_at = now()

@@ -4,10 +4,10 @@
 -- Prérequis : 089 appliquée, GO de QA, décision écrite de Yao. Exécution par le Coordinator.
 -- Effet : au-delà du seuil de franchise, taux du palier inférieur (plancher du pays), sans plafond ;
 -- Fédération sur devis (libre-service refusé par l'API et masqué dans l'UI).
--- Alignement des seuils de bascule : à l'activation, pricing_plans.switch_threshold est dérivé de la grille v2
--- (source unique : Graine 300 000, Coopérative 1 200 000 ; Pousse déjà à 500 000). La 089 ne touche pas pricing_plans,
--- donc tant que ce script n'est pas exécuté les lecteurs legacy restent sur les valeurs prod (250 000 / 1 000 000,
--- relues le 2/12/2026).
+-- Seuils de bascule : en mode grid, les lecteurs (evaluatePlanSwitch, reco, éditeur) suivent la version en vigueur
+-- à l'instant t (effective_from <= now()), le même résolveur que les devis. La copie vers pricing_plans n'a lieu
+-- QUE si la date d'effet est déjà atteinte (jamais en avance, aucun job). Date future : pricing_plans reste à
+-- 250 000 / 1 000 000 (relus le 2/12/2026) jusqu'à ce que la date arrive ; les lecteurs grid basculent alors seuls.
 -- Rollback : scripts/schema/activation/089_activation_grid.rollback.sql (mode -> legacy + restauration exacte 250 000 / 1 000 000).
 
 BEGIN;
@@ -33,7 +33,8 @@ UPDATE public.pricing_grid_versions
 SET status = 'active', effective_from = COALESCE(NULLIF(current_setting('gwa.grid_effective_from', TRUE), '')::timestamptz, now()), updated_at = now()
 WHERE country_code = 'CI' AND version = 2 AND status = 'draft';
 
--- 2) Seuils de bascule mensuels : pricing_plans est dérivé de la grille CI v2 (source).
+-- 2) Seuils de bascule mensuels : pricing_plans est dérivé de la grille CI v2, UNIQUEMENT si la date
+--    d'effet est déjà atteinte (g.effective_from <= now()). Date future : aucune copie (la copie ne peut pas devancer).
 --    Seulement si les valeurs sont encore celles de la prod (FREE 250 000, COOP_START 1 000 000).
 --    STARTER (500 000) est déjà aligné, non modifié.
 UPDATE public.pricing_plans p
@@ -42,6 +43,8 @@ FROM public.pricing_grid_versions g, public.pricing_grid_tiers t
 WHERE t.grid_version_id = g.id
   AND t.plan_code = p.code
   AND g.country_code = 'CI' AND g.version = 2
+  AND g.effective_from IS NOT NULL
+  AND g.effective_from <= now()
   AND (
     (p.code = 'FREE' AND p.switch_threshold = 250000 AND t.switch_threshold = 300000)
     OR (p.code = 'COOP_START' AND p.switch_threshold = 1000000 AND t.switch_threshold = 1200000)
@@ -65,18 +68,24 @@ BEGIN
   IF (SELECT status FROM public.pricing_grid_versions WHERE country_code = 'CI' AND version = 2) <> 'active' THEN
     RAISE EXCEPTION 'après activation : version CI v2 non active';
   END IF;
-  -- Seuils de bascule : pricing_plans aligné sur la grille v2 (300 000 / 500 000 / 1 200 000), même si la date d'effet est future.
-  IF (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'FREE') <> 300000
-     OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'STARTER') <> 500000
-     OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'COOP_START') <> 1200000 THEN
-    RAISE EXCEPTION 'après activation : seuils de bascule pricing_plans non alignés sur la grille v2';
-  END IF;
+  -- Date d'effet future : pricing_plans reste aux valeurs prod (la copie ne devance pas) ; les devis aussi.
   IF (SELECT effective_from FROM public.pricing_grid_versions WHERE country_code = 'CI' AND version = 2) > now() THEN
+    IF (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'FREE') <> 250000
+       OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'STARTER') <> 500000
+       OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'COOP_START') <> 1000000 THEN
+      RAISE EXCEPTION 'après activation (date d''effet future) : pricing_plans.switch_threshold modifié avant la date';
+    END IF;
     q := public.gwa_quote_pricing(NULL, 500000, (SELECT id FROM public.pricing_plans WHERE code = 'FREE'));
     IF (q->>'seller_commission')::numeric <> 12000 OR q ? 'pricing_mode' THEN
       RAISE EXCEPTION 'après activation (date d''effet future) : devis modifié avant la date : %', q;
     END IF;
     RETURN;
+  END IF;
+  -- Date d'effet déjà atteinte : pricing_plans dérivé de la grille v2 (300 000 / 500 000 / 1 200 000).
+  IF (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'FREE') <> 300000
+     OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'STARTER') <> 500000
+     OR (SELECT switch_threshold FROM public.pricing_plans WHERE code = 'COOP_START') <> 1200000 THEN
+    RAISE EXCEPTION 'après activation : seuils de bascule pricing_plans non alignés sur la grille v2';
   END IF;
   IF (public.gwa_quote_pricing(NULL, 500000, (SELECT id FROM public.pricing_plans WHERE code = 'FREE'))->>'grid_version')::int <> 2 THEN
     RAISE EXCEPTION 'après activation : version en vigueur ≠ 2';
