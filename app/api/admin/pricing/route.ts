@@ -4,6 +4,7 @@ import { canEditCommercialSettings } from "@/lib/auth/admin-permissions"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { platformPricingFromRows } from "@/lib/pricing/margin-simulator"
+import { loadGridParams } from "@/lib/pricing/grid-server"
 
 /** Réglages plateforme lus par gwa_quote_pricing (lecture seule ici). */
 const PLATFORM_PRICING_KEYS = [
@@ -49,7 +50,7 @@ export async function GET() {
         { status: gate.user ? 403 : 401 },
       )
     }
-    const [plans, settings, audit, platformRows] = await Promise.all([
+    const [plans, settings, audit, platformRows, grid, paramAudit] = await Promise.all([
       gate.admin.from("pricing_plans").select("*").order("target").order("monthly_fee"),
       gate.admin.from("pricing_settings").select("*").eq("id", 1).maybeSingle(),
       gate.admin
@@ -58,6 +59,13 @@ export async function GET() {
         .order("created_at", { ascending: false })
         .limit(30),
       gate.admin.from("platform_settings").select("key, value").in("key", [...PLATFORM_PRICING_KEYS]),
+      // 089 : paramètres par pays (null si la migration n'est pas appliquée).
+      loadGridParams(gate.admin).catch(() => null),
+      gate.admin
+        .from("pricing_param_audit")
+        .select("id, table_name, row_key, action, old_value, new_value, actor_id, db_role, changed_at")
+        .order("changed_at", { ascending: false })
+        .limit(30),
     ])
     if (plans.error) {
       return NextResponse.json(
@@ -69,7 +77,8 @@ export async function GET() {
       plans: plans.data ?? [],
       settings: settings.data,
       audit: audit.data ?? [],
-      platform: platformPricingFromRows(platformRows.data),
+      platform: { ...platformPricingFromRows(platformRows.data), ...(grid ? { grid } : {}) },
+      param_audit: paramAudit?.error ? [] : (paramAudit?.data ?? []),
     })
   } catch (err) {
     console.error("[api/admin/pricing GET]", err)
