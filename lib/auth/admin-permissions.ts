@@ -98,7 +98,7 @@ export function canToggleFeatureFlags(role: AdminRole): boolean {
 }
 
 /** Drapeaux réglementés (wallet = agrément BCEAO) : super_admin uniquement. */
-export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = ["wallet", "internal_wallet"]
+export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = ["wallet", "internal_wallet", "factoring"]
 
 export function canToggleFeatureFlag(role: AdminRole, flag: string): boolean {
   if (!canToggleFeatureFlags(role)) return false
