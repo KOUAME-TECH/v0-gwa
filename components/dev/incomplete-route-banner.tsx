@@ -1,13 +1,13 @@
 "use client"
 
 import { getRouteStatus } from "@/lib/routes/inventory"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 
 /**
  * Bandeau visible en développement uniquement pour les routes partial/missing.
  */
 export function IncompleteRouteBanner() {
-  const pathname = usePathname()
+  const pathname = useShellPathname()
   if (process.env.NODE_ENV === "production") return null
 
   const entry = getRouteStatus(pathname)
