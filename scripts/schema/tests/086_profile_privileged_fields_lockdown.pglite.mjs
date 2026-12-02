@@ -142,6 +142,44 @@ eq("KYC : demande créée par le membre forcée à pending", (await db.query(`se
 await as("service_role", null, `update public.verification_requests set status = 'approved' where user_id = '${U}'`)
 eq("KYC : approbation serveur OK", (await db.query(`select status from public.verification_requests`)).rows[0].status, "approved")
 
+// --- Condition QA n°5 : contournement par set_config / rôle JWT forgé ---
+console.log("— Contournements (set_config, rôle JWT forgé, fonction DEFINER) —")
+await as("service_role", null, `update public.profiles set is_verified = false, subscription_tier = 'free', scg_score = 100, user_type = 'producteur' where id = '${U}'`)
+const forge = `{"role":"service_role","sub":"${U}"}`
+await db.exec(`reset role; set role authenticated;
+  select set_config('request.jwt.claims', '${forge}', false), set_config('request.jwt.claim.role', 'service_role', false);
+  update public.profiles set is_verified = true, subscription_tier = 'pro', scg_score = 1000, user_type = 'cooperative' where id = '${U}';
+  reset role; select set_config('request.jwt.claims', '', false), set_config('request.jwt.claim.role', '', false);`)
+eq("set_config('request.jwt.claims'/'claim.role', service_role) par un membre : UPDATE toujours protégé (current_user)",
+  await prof("is_verified, subscription_tier, scg_score, user_type"), { is_verified: false, subscription_tier: "free", scg_score: 100, user_type: "producteur" })
+await db.exec(`reset role; set role authenticated;
+  select set_config('request.jwt.claims', '${forge}', false), set_config('request.jwt.claim.role', 'service_role', false);
+  delete from public.profiles where id = '${U}';
+  insert into public.profiles(id, full_name, is_verified, subscription_tier, scg_score, user_type) values ('${U}', 'Awa', true, 'pro', 1000, 'cooperative');
+  reset role; select set_config('request.jwt.claims', '', false), set_config('request.jwt.claim.role', '', false);`)
+eq("même contournement sur supprimer puis recréer : valeurs par défaut",
+  await prof("is_verified, subscription_tier, scg_score, user_type"), { is_verified: false, subscription_tier: "free", scg_score: 0, user_type: null })
+await as("service_role", null, `update public.profiles set user_type = 'producteur', sub_type = 'producteur_individuel', phone = '+2250700000000', phone_verified = true, is_verified = true, subscription_tier = 'pro', scg_score = 640 where id = '${U}'`)
+// Fonction SECURITY DEFINER (propriétaire = superuser) appelée par un membre : current_user = propriétaire, JWT = authenticated
+await db.exec(`create function public.zz_member_rpc() returns void language sql security definer as $$ update public.profiles set is_verified = false, scg_score = 1, subscription_tier = 'free' where true $$;
+  grant execute on function public.zz_member_rpc() to authenticated;`)
+await as("authenticated", U, `select public.zz_member_rpc()`)
+eq("écriture via fonction DEFINER appelée par un membre (JWT authenticated) : protégée",
+  await prof("is_verified, scg_score, subscription_tier"), { is_verified: true, scg_score: 640, subscription_tier: "pro" })
+await db.exec(`drop function public.zz_member_rpc()`)
+// Rôle JWT forgé « authenticated » alors que le rôle SQL est service_role : service_role non bridé (cas serveur légitime)
+await as("service_role", null, `update public.profiles set scg_score = 700 where id = '${U}'`)
+eq("service_role (current_user + JWT) : écriture serveur autorisée", (await prof("scg_score")).scg_score, 700)
+// Trigger KYC : même contournement
+await db.exec(`reset role; set role authenticated;
+  select set_config('request.jwt.claims', '${forge}', false), set_config('request.jwt.claim.role', 'service_role', false);
+  insert into public.verification_requests(user_id, request_type, status, reviewed_at, notes) values ('${U}', 'user', 'approved', now(), 'forgé');
+  reset role; select set_config('request.jwt.claims', '', false), set_config('request.jwt.claim.role', '', false);`)
+eq("KYC : demande forgée via set_config forcée à pending (une seule demande approuvée : celle du serveur)",
+  (await db.query(`select count(*) filter (where status='approved')::int a, count(*) filter (where status='pending')::int p, count(*) filter (where notes='forgé')::int f from public.verification_requests`)).rows[0], { a: 1, p: 1, f: 0 })
+// Documentation du contrôle : les deux fonctions sont SECURITY INVOKER
+eq("fonctions de protection SECURITY INVOKER", (await db.query(`select bool_or(prosecdef) d from pg_proc where proname in ('protect_profile_privileged_fields','protect_verification_request_insert')`)).rows[0].d, false)
+
 try { await as("authenticated", U, `truncate public.profiles`); ko("TRUNCATE profiles passe") } catch { ok("authenticated : TRUNCATE profiles refusé") }
 try { await as("authenticated", U, `select public.protect_profile_privileged_fields()`); ko("fonction appelable") } catch { ok("fonction de protection non appelable par un membre") }
 

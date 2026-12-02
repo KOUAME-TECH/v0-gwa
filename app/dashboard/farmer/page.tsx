@@ -77,11 +77,18 @@ export default function FarmerDashboard() {
         return
       }
 
-      const { data: profileData } = await supabase
-        .from("profiles")
-        .select("id, full_name, subscription_tier, scg_score, scg_bancable")
-        .eq("id", authUser.id)
-        .single()
+      // profile_self() (SECURITY DEFINER) : scg_* n'est plus lisible directement avec la session du membre (087)
+      const { data: selfRows } = await supabase.rpc("profile_self")
+      const selfRow = Array.isArray(selfRows) ? selfRows[0] : selfRows
+      const profileData = selfRow
+        ? {
+            id: selfRow.id,
+            full_name: selfRow.full_name,
+            subscription_tier: selfRow.subscription_tier,
+            scg_score: selfRow.scg_score,
+            scg_bancable: selfRow.scg_bancable,
+          }
+        : null
       setProfile(profileData)
 
       const { data: productsData } = await supabase

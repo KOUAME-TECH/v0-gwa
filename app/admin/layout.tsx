@@ -126,11 +126,15 @@ export default function AdminLayout({
           return
         }
 
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("full_name, avatar_url, email, user_type")
-          .eq("id", user.id)
-          .single()
+        // 087 : email hors liste blanche → profile_self() (SECURITY DEFINER, WHERE id = auth.uid())
+        const { data: selfRows } = await supabase.rpc("profile_self")
+        const self = (Array.isArray(selfRows) ? selfRows[0] : selfRows) as
+          | { full_name?: string | null; avatar_url?: string | null; email?: string | null; user_type?: string | null }
+          | null
+          | undefined
+        const profile = self
+          ? { full_name: self.full_name, avatar_url: self.avatar_url, email: self.email, user_type: self.user_type }
+          : null
 
         if (!isMounted) return
 
@@ -138,7 +142,7 @@ export default function AdminLayout({
           id: user.id,
           email: user.email || "",
           full_name: profile?.full_name || "Admin",
-          avatar_url: profile?.avatar_url,
+          avatar_url: profile?.avatar_url ?? undefined,
           role: status.role as AdminRole,
           user_type: profile?.user_type ?? null,
         })

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { clampScg, SCG_BANCABLE_MIN } from "@/lib/scg/scale"
 import { createClient } from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
 import { dimensionsFromRow, SCG_5C_COLUMNS } from "@/lib/scg/row"
 
 type RouteParams = { params: Promise<{ profileId: string }> }
@@ -24,7 +25,28 @@ const BADGE_LABELS: Record<string, string> = {
 export async function GET(_request: Request, { params }: RouteParams) {
   try {
     const { profileId } = await params
-    const supabase = await createClient()
+
+    // Accès réservé au propriétaire du profil ou à un admin actif (087 : le score n'est plus public).
+    const session = await createClient()
+    const {
+      data: { user },
+    } = await session.auth.getUser()
+    if (!user) {
+      return NextResponse.json({ error: "Non authentifié" }, { status: 401 })
+    }
+    // Lecture par la service role APRÈS contrôle d'accès : profiles.scg_* n'est plus lisible avec la session du membre.
+    const supabase = createAdminClient()
+    if (user.id !== profileId) {
+      const { data: adminRole } = await supabase
+        .from("admin_roles")
+        .select("id")
+        .eq("user_id", user.id)
+        .eq("is_active", true)
+        .maybeSingle()
+      if (!adminRole) {
+        return NextResponse.json({ error: "Accès refusé" }, { status: 403 })
+      }
+    }
 
     const thirtyDaysAgo = new Date()
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)

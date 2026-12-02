@@ -8,7 +8,7 @@ DROP TRIGGER IF EXISTS trg_0_protect_profile_privileged ON public.profiles;
 DROP TRIGGER IF EXISTS trg_protect_profile_privileged ON public.profiles;
 DROP TRIGGER IF EXISTS trg_protect_profile_scg_insert ON public.profiles;
 DROP FUNCTION IF EXISTS public.protect_profile_privileged_fields();
-DROP FUNCTION IF EXISTS public.profile_request_is_member();
+DROP FUNCTION IF EXISTS public.profile_request_is_member(); -- (absente depuis le durcissement du 02/12 ; IF EXISTS pour les rejeux)
 
 -- Fonction d'origine (copie de la prod au 25/11/2026)
 CREATE OR REPLACE FUNCTION public.protect_profile_privileged_columns()

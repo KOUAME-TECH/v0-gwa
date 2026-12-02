@@ -34,7 +34,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Email invalide" }, { status: 400 })
     }
 
-    const { data: profile } = await supabase
+    // 087 : colonnes PII hors liste blanche → lecture service_role de SA ligne (id = session).
+    const { data: profile } = await createAdminClient()
       .from("profiles")
       .select("phone, email, linked_email, email_linked_at, phone_verified")
       .eq("id", user.id)

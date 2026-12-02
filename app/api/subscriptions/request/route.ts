@@ -45,7 +45,8 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const { data: profile } = await supabase
+    // 087 : phone hors liste blanche → lecture service_role de SA ligne (id = session).
+    const { data: profile } = await createAdminClient()
       .from("profiles")
       .select("subscription_tier, user_type, full_name, phone")
       .eq("id", user.id)

@@ -37,7 +37,8 @@ export async function POST(request: NextRequest) {
     let email = "invite@gwa.local"
     let name = "Invité Yelly"
     if (user) {
-      const { data: profile } = await supabase
+      // 087 : email hors liste blanche → lecture service_role de SA ligne (id = session).
+      const { data: profile } = await createAdminClient()
         .from("profiles")
         .select("full_name, email")
         .eq("id", user.id)

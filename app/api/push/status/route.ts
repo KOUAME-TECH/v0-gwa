@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { createClient } from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
 import { sendPushToUser } from "@/lib/notifications/push"
 import { getOneSignalAppId, getOneSignalRestApiKey } from "@/lib/notifications/onesignal-config"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
@@ -18,7 +19,8 @@ export async function GET() {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 })
   }
 
-  const { data: profile } = await supabase
+  // 087 : onesignal_player_id hors liste blanche → lecture service_role, ligne = session uniquement.
+  const { data: profile } = await createAdminClient()
     .from("profiles")
     .select("onesignal_player_id")
     .eq("id", user.id)
