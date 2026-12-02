@@ -17,7 +17,7 @@ export default async function ProfilPage() {
     redirect("/auth/login?redirect=%2Fprofil")
   }
 
-  const { profile, partial } = await loadOwnProfile(session.supabase, session.user)
+  const { profile, partial, scg } = await loadOwnProfile(session.supabase, session.user)
 
-  return <ProfilScreen profile={toDisplayedProfile(profile)} partial={partial} />
+  return <ProfilScreen profile={toDisplayedProfile(profile)} partial={partial} initialScg={scg} />
 }

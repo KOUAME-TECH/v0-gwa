@@ -189,20 +189,32 @@ describe("passe 087 — lectures de profiles en session (navigateur + serveur no
 describe("écrans corrigés — /profil, /affacturage, /scg", () => {
   const read = (p: string) => readFileSync(join(ROOT, p), "utf8")
 
-  it("/profil lit le score par /api/scg/me, jamais par scg_scores ni profiles.scg_* en navigateur", () => {
+  it("/profil affiche le score serveur (profile_self) et ne lit pas scg_* / scg_scores en navigateur", () => {
+    const page = read("app/profil/page.tsx")
     const s = read("app/profil/profil-screen.tsx")
+    expect(page).toContain("initialScg={scg}")
+    expect(s).toContain("initialScg")
+    expect(s).toContain("parseOwnScgPayload")
     expect(s).toContain("/api/scg/me")
     expect(s).not.toMatch(/from\(\s*["']scg_scores["']\s*\)/)
     expect(s).not.toMatch(SCG_RE)
-    expect(s).toContain('data-testid="scg-error"') // erreur visible
+    expect(s).toContain('data-testid="scg-error"')
     expect(s).toMatch(/console\.error\("\[profil\] lecture du score"/)
+    expect(s).not.toMatch(/!!score\?\.calculated_at && typeof score\.score_total === "number"/)
   })
 
-  it("/affacturage lit le score par /api/scg/me, termine toujours le chargement et montre l'erreur", () => {
-    const s = read("app/affacturage/page.tsx")
-    expect(s).toContain("/api/scg/me")
+  it("/affacturage : éligibilité au rendu serveur, /api/factoring ne bloque plus la page", () => {
+    const page = read("app/affacturage/page.tsx")
+    const s = read("app/affacturage/affacturage-screen.tsx")
+    expect(page).toContain("loadOwnProfile")
+    expect(page).toContain("initialScg={scg}")
+    expect(page).not.toMatch(/^["']use client["']/m)
+    expect(s).toContain("initialScg")
+    expect(s).toContain("parseOwnScgPayload")
     expect(s).not.toContain("/api/auth/me")
-    expect(s).toMatch(/finally\s*\{\s*setLoading\(false\)/)
+    expect(s).not.toMatch(/Promise\.all\(\s*\[\s*fetch\(["']\/api\/scg\/me/)
+    expect(s).not.toMatch(/if \(loading\)/)
+    expect(s).toContain("requestsLoading")
     expect(s).toContain('data-testid="affacturage-error"')
   })
 
