@@ -5,6 +5,7 @@ import Link from "next/link"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { MarginAlertCard } from "@/components/admin/margin-alert-card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { 
   DollarSign, TrendingUp, Wallet, 
@@ -103,6 +104,8 @@ export default function AdminFinancesPage() {
           </Button>
         </div>
       </div>
+
+      <MarginAlertCard period={Number(period) || 30} />
 
       {/* Stats Grid */}
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">

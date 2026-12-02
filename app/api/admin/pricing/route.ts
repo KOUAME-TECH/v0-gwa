@@ -3,6 +3,14 @@ import { requireAdminSection } from "@/lib/auth/require-admin"
 import { canEditCommercialSettings } from "@/lib/auth/admin-permissions"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
+import { platformPricingFromRows } from "@/lib/pricing/margin-simulator"
+
+/** Réglages plateforme lus par gwa_quote_pricing (lecture seule ici). */
+const PLATFORM_PRICING_KEYS = [
+  "buyer_service_fee_fixed",
+  "franchise_surplus_rate",
+  "franchise_surplus_mode",
+] as const
 
 const PLAN_FIELDS = [
   "monthly_fee",
@@ -41,7 +49,7 @@ export async function GET() {
         { status: gate.user ? 403 : 401 },
       )
     }
-    const [plans, settings, audit] = await Promise.all([
+    const [plans, settings, audit, platformRows] = await Promise.all([
       gate.admin.from("pricing_plans").select("*").order("target").order("monthly_fee"),
       gate.admin.from("pricing_settings").select("*").eq("id", 1).maybeSingle(),
       gate.admin
@@ -49,6 +57,7 @@ export async function GET() {
         .select("id, plan_id, actor_id, action, before_state, after_state, created_at")
         .order("created_at", { ascending: false })
         .limit(30),
+      gate.admin.from("platform_settings").select("key, value").in("key", [...PLATFORM_PRICING_KEYS]),
     ])
     if (plans.error) {
       return NextResponse.json(
@@ -60,6 +69,7 @@ export async function GET() {
       plans: plans.data ?? [],
       settings: settings.data,
       audit: audit.data ?? [],
+      platform: platformPricingFromRows(platformRows.data),
     })
   } catch (err) {
     console.error("[api/admin/pricing GET]", err)
