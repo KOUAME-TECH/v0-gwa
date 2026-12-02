@@ -100,6 +100,10 @@ const nextConfig = {
       { source: p, headers: [{ key: "Cache-Control", value: PRIVATE_NO_STORE }] },
       { source: `${p}/:path*`, headers: [{ key: "Cache-Control", value: PRIVATE_NO_STORE }] },
     ]),
+    // /api/admin n'est pas un préfixe de page (évite le Service Worker) mais
+    // ses 401/403 recevaient sinon `public, max-age=0`.
+    { source: "/api/admin", headers: [{ key: "Cache-Control", value: PRIVATE_NO_STORE }] },
+    { source: "/api/admin/:path*", headers: [{ key: "Cache-Control", value: PRIVATE_NO_STORE }] },
   ],
   /** Alias legacy — une seule source de vérité pour les redirections */
   redirects: async () => [
