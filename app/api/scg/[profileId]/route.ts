@@ -2,25 +2,10 @@ import { NextResponse } from "next/server"
 import { clampScg, SCG_BANCABLE_MIN } from "@/lib/scg/scale"
 import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/admin"
+import { scgBadgeLabel } from "@/lib/scg/badge-labels"
 import { dimensionsFromRow, SCG_5C_COLUMNS } from "@/lib/scg/row"
 
 type RouteParams = { params: Promise<{ profileId: string }> }
-
-const BADGE_LABELS: Record<string, string> = {
-  excellence: "Excellence",
-  confirme: "Confirmé",
-  actif: "Actif",
-  debutant: "Débutant",
-  insuffisant: "Insuffisant",
-  debut: "Débutant",
-  fiable: "Fiable",
-  expert: "Expert",
-  elite: "Élite",
-  cooperative_debutante: "Coop. débutante",
-  cooperative_active: "Coop. active",
-  cooperative_confiance: "Coop. confiance",
-  cooperative_elite: "Coop. élite",
-}
 
 /** Score personnel : jamais en cache partagé, quel que soit le statut. */
 const NO_STORE = "private, no-store"
@@ -121,7 +106,7 @@ async function handleGet(_request: Request, { params }: RouteParams) {
         profile_id: profileId,
         score_total: scoreTotal,
         badge,
-        badge_label: BADGE_LABELS[badge] ?? badge,
+        badge_label: scgBadgeLabel(badge),
         bancable: profile.scg_bancable ?? latestScore?.bancable ?? scoreTotal >= SCG_BANCABLE_MIN,
         calculated_at: profile.scg_calculated_at ?? latestScore?.created_at ?? null,
         dimensions: dimensionsFromRow(latestScore),

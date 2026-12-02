@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { createClient } from "@/lib/supabase/client"
 import type { DisplayedProfile } from "@/lib/profile/self"
+import { scgBadgeLabel } from "@/lib/scg/badge-labels"
 import { isScgCalculated, parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
 import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -94,6 +95,7 @@ export default function ProfilScreen({
   const [isAdmin, setIsAdmin] = useState(false)
   const [adminRoleLabel, setAdminRoleLabel] = useState<string | null>(null)
   const [scgScore, setScgScore] = useState<number | null>(isScgCalculated(initialScg) ? initialScg!.score_total : null)
+  const [scgBadge, setScgBadge] = useState<string | null>(isScgCalculated(initialScg) ? initialScg!.badge : null)
   const [scgDims, setScgDims] = useState<SCGDimensions | null>(isScgCalculated(initialScg) ? initialScg!.dimensions : null)
   const [scgError, setScgError] = useState(false)
   const [scgReload, setScgReload] = useState(0)
@@ -186,6 +188,7 @@ export default function ProfilScreen({
         const parsed = parseOwnScgPayload(body)
         if (parsed && isScgCalculated(parsed)) {
           setScgScore(parsed.score_total)
+          setScgBadge(parsed.badge)
           setScgDims(parsed.dimensions)
           setScgError(false)
           return
@@ -517,7 +520,7 @@ export default function ProfilScreen({
                 </h3>
                 {level ? (
                   <span className="text-sm font-semibold text-[#2F7D32]">
-                    {formatScg(scgScore)} · {level.label}
+                    {formatScg(scgScore)} · {scgBadgeLabel(scgBadge)}
                   </span>
                 ) : scgError ? (
                   <span className="text-xs text-red-600" role="alert" data-testid="scg-error">
