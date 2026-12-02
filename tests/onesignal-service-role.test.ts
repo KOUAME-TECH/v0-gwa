@@ -2,7 +2,6 @@ import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 // 087 : onesignal_player_id est hors liste blanche de GRANT SELECT → lecture/écriture par service_role uniquement
 // (après contrôle de session, id = session, jamais le body). Aucun GRANT de la colonne à authenticated.
 
