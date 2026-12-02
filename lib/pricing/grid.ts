@@ -195,6 +195,8 @@ export function latestVersion(params: GridParams, countryCode: string): GridVers
 
 /**
  * Seuil de bascule mensuel (GMV vendue dans le mois) : écart d'abonnement ÷ écart de taux de l'offre.
+ * Source unique de la v2 : pricing_grid_tiers.switch_threshold (vérifié égal au calcul).
+ * pricing_plans.switch_threshold en est dérivé à l'activation, pas l'inverse.
  * null si non calculable (offre sur devis, taux non décroissant).
  */
 export function switchVolume(from: GridTier, to: GridTier): number | null {

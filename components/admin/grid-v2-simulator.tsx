@@ -78,6 +78,7 @@ export function GridV2Simulator({
         <p className={`mt-1 ${guardrails.length ? "text-red-700" : "text-[#1F5C2E]"}`}>
           Contrôles : {guardrails.length ? guardrails.join(" ; ") : "grille cohérente"}
         </p>
+        <SwitchAlignment plans={plans} grid={grid} versionId={country.id} />
       </div>
 
       <div className="overflow-x-auto rounded-2xl border bg-white">
@@ -178,5 +179,29 @@ export function GridV2Simulator({
         </table>
       </div>
     </div>
+  )
+}
+
+function SwitchAlignment({
+  plans,
+  grid,
+  versionId,
+}: {
+  plans: (PricingPlanInput & { id: string })[]
+  grid: GridParams
+  versionId: string
+}) {
+  const list = plans.filter((plan) => {
+    const tier = ladder(grid, versionId, plan.target).find((t) => t.plan_code === planCodeOf(plan))
+    return Boolean(tier && tier.switch_threshold != null && (plan.switch_threshold ?? null) !== tier.switch_threshold)
+  })
+  return (
+    <p className="mt-1 text-xs text-[#4B5563]">
+      {list.length
+        ? `pricing_plans n'est pas encore aligné (${list
+            .map((p) => `${p.displayName || p.name} ${money(p.switch_threshold ?? 0)} F`)
+            .join(", ")}) : l'alignement se fait à l'activation, à partir de la grille.`
+        : "Seuils de bascule : une seule source, la grille v2 ; pricing_plans en est aligné."}
+    </p>
   )
 }

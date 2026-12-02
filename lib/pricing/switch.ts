@@ -79,8 +79,10 @@ export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus
   if (!loaded) return empty
   let current: PlanRow = loaded
 
-  // Grille v2 (mode grid) : seuil et palier de bascule viennent des paramètres du pays ;
-  // jamais de bascule automatique vers une offre sur devis (Fédération).
+  // Grille v2 (mode grid) : seuil et palier de bascule viennent de la grille (source unique de la v2).
+  // À l'activation, pricing_plans.switch_threshold est dérivé de cette grille (300 000 / 1 200 000) ;
+  // en legacy, on lit encore pricing_plans (valeurs prod : 250 000 / 1 000 000). Jamais de bascule
+  // automatique vers une offre sur devis (Fédération).
   let nextFilter: { column: "id" | "code"; value: string } | null = loaded.next_plan_id
     ? { column: "id", value: loaded.next_plan_id }
     : null
