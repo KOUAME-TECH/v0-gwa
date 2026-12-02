@@ -1,7 +1,6 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { createClient } from "@/lib/supabase/client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -66,8 +65,7 @@ export default function AdminDisputesPage() {
   const [refundAmount, setRefundAmount] = useState("")
   const [newStatus, setNewStatus] = useState<string>("")
   const [escrowOutcome, setEscrowOutcome] = useState<string>("release_seller")
-  
-  const supabase = createClient()
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     loadDisputes()
@@ -76,18 +74,15 @@ export default function AdminDisputesPage() {
   async function loadDisputes() {
     setLoading(true)
     
-    const { data } = await supabase
-      .from('disputes')
-      .select(`
-        *,
-        orders:order_id (order_number, total_amount, status, buyer_id, seller_id),
-        opener:opened_by (full_name, email, avatar_url),
-        assignee:assigned_to (full_name)
-      `)
-      .order('created_at', { ascending: false })
-
-    if (data) {
-      setDisputes(data as Dispute[])
+    try {
+      const res = await fetch("/api/admin/disputes", { cache: "no-store" })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = await res.json()
+      setDisputes((body.disputes ?? []) as Dispute[])
+      setLoadError(null)
+    } catch (err) {
+      console.error("[admin/disputes]", err)
+      setLoadError("Impossible de charger les litiges.")
     }
     setLoading(false)
   }
@@ -249,6 +244,15 @@ export default function AdminDisputesPage() {
           </CardContent>
         </Card>
       </div>
+
+      {loadError ? (
+        <div role="alert" data-testid="disputes-error" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          <p>{loadError}</p>
+          <button type="button" className="mt-1 font-medium underline" onClick={() => void loadDisputes()}>
+            Réessayer
+          </button>
+        </div>
+      ) : null}
 
       {/* Search */}
       <div className="relative">
