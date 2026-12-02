@@ -12,7 +12,7 @@ import { Banknote, TrendingUp, Clock, CheckCircle2, XCircle, AlertCircle } from 
 import { formatDistanceToNow } from "date-fns"
 import { fr } from "date-fns/locale"
 import { isFactoringEligible } from "@/lib/factoring/eligibility"
-import { parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
+import { isScgCalculated, parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
 
 interface FactoringRequest {
   id: string
@@ -44,9 +44,9 @@ export default function AffacturageScreen({
 }) {
   const router = useRouter()
   const [requestsLoading, setRequestsLoading] = useState(true)
-  const [profile, setProfile] = useState<{ scg_score: number; scg_bancable: boolean; scg_badge: string } | null>(
+  const [profile, setProfile] = useState<{ scg_score: number; scg_bancable: boolean; scg_badge: string; scg_calculated: boolean } | null>(
     initialScg
-      ? { scg_score: initialScg.score_total, scg_bancable: initialScg.bancable, scg_badge: initialScg.badge }
+      ? { scg_score: initialScg.score_total, scg_bancable: initialScg.bancable, scg_badge: initialScg.badge, scg_calculated: isScgCalculated(initialScg) }
       : null,
   )
   const [requests, setRequests] = useState<FactoringRequest[]>([])
@@ -81,6 +81,7 @@ export default function AffacturageScreen({
             scg_score: parsed.score_total,
             scg_bancable: parsed.bancable,
             scg_badge: parsed.badge,
+            scg_calculated: isScgCalculated(parsed),
           })
         } else {
           setProfile(null)
@@ -169,7 +170,11 @@ export default function AffacturageScreen({
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-sm text-muted-foreground">Score SCG</p>
-                <p className="text-2xl font-bold">{formatScg(profile?.scg_score)}</p>
+                {profile?.scg_calculated === false ? (
+                  <p className="text-lg font-semibold text-muted-foreground" data-testid="scg-not-calculated">Pas encore calculé</p>
+                ) : (
+                  <p className="text-2xl font-bold">{formatScg(profile?.scg_score)}</p>
+                )}
               </div>
               {eligible ? (
                 <Badge className="bg-green-100 text-green-700">Éligible</Badge>

@@ -27,6 +27,14 @@ export function isoDateOrNull(value: unknown): string | null {
   return null
 }
 
+/**
+ * Un profil jamais calculé a score_total = 0 ET aucune date de calcul : on affiche
+ * « Pas encore calculé » et non « 0 / 1000 ». Un 0 réellement calculé a une date.
+ */
+export function isScgCalculated(score: Pick<OwnScgScore, "score_total" | "calculated_at"> | null | undefined): boolean {
+  return !!score && (score.score_total > 0 || score.calculated_at != null)
+}
+
 function dimensionsFromUnknown(value: unknown): SCGDimensions | null {
   if (!value || typeof value !== "object") return null
   const d = value as Record<string, unknown>

@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { createClient } from "@/lib/supabase/client"
 import type { DisplayedProfile } from "@/lib/profile/self"
-import { parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
+import { isScgCalculated, parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
 import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -93,8 +93,8 @@ export default function ProfilScreen({
   const [isLoggingOut, setIsLoggingOut] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
   const [adminRoleLabel, setAdminRoleLabel] = useState<string | null>(null)
-  const [scgScore, setScgScore] = useState<number | null>(initialScg?.score_total ?? null)
-  const [scgDims, setScgDims] = useState<SCGDimensions | null>(initialScg?.dimensions ?? null)
+  const [scgScore, setScgScore] = useState<number | null>(isScgCalculated(initialScg) ? initialScg!.score_total : null)
+  const [scgDims, setScgDims] = useState<SCGDimensions | null>(isScgCalculated(initialScg) ? initialScg!.dimensions : null)
   const [scgError, setScgError] = useState(false)
   const [scgReload, setScgReload] = useState(0)
   const [statsError, setStatsError] = useState(false)
@@ -184,14 +184,15 @@ export default function ProfilScreen({
         const body: unknown = await res.json()
         if (!mounted) return
         const parsed = parseOwnScgPayload(body)
-        if (parsed) {
+        if (parsed && isScgCalculated(parsed)) {
           setScgScore(parsed.score_total)
           setScgDims(parsed.dimensions)
           setScgError(false)
           return
         }
-        // Réponse 200 sans score : garder le score serveur s'il existe, sinon « Pas encore calculé ».
-        if (!initialScg) {
+        // Réponse 200 sans score, ou profil jamais calculé (0 sans date) : « Pas encore calculé »,
+        // jamais « 0 / 1000 ». On garde le score serveur seulement s'il est réellement calculé.
+        if (!isScgCalculated(initialScg)) {
           setScgScore(null)
           setScgDims(null)
         }
