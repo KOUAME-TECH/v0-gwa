@@ -10,10 +10,12 @@ import { listPublishQueue } from "@/lib/offline/publish-queue"
 import { flushPublishQueue } from "@/lib/offline/sync"
 import { createClient } from "@/lib/supabase/client"
 import { cn } from "@/lib/utils"
+import { useI18n } from "@/components/i18n/i18n-provider"
 
 type Status = "online" | "offline" | "restored"
 
 export function OfflineBanner({ offsetForDesktopNav = false }: { offsetForDesktopNav?: boolean }) {
+  const { t } = useI18n()
   const [status, setStatus] = useState<Status>("online")
   const [draftHint, setDraftHint] = useState(false)
   const [catalogHint, setCatalogHint] = useState(false)
@@ -94,10 +96,13 @@ export function OfflineBanner({ offsetForDesktopNav = false }: { offsetForDeskto
     >
       {status === "offline" ? (
         <>
-          <span className="inline-flex items-center gap-1.5 text-sm">
-            <WifiOff className="h-4 w-4" aria-hidden />
-            Hors ligne
-            {queueCount > 0 ? ` · ${queueCount} en file` : ""}
+          <span className="flex basis-full flex-col items-center text-center">
+            <span className="inline-flex items-center gap-1.5 text-sm">
+              <WifiOff className="h-4 w-4" aria-hidden />
+              {t("offline.title")}
+              {queueCount > 0 ? ` · ${t("offline.queue", { count: queueCount })}` : ""}
+            </span>
+            <span className="text-xs font-normal opacity-95">{t("offline.body")}</span>
           </span>
           {catalogHint && (
             <Link
@@ -105,14 +110,14 @@ export function OfflineBanner({ offsetForDesktopNav = false }: { offsetForDeskto
               className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/25 px-3 py-2 underline-offset-2 hover:underline"
             >
               <ShoppingBag className="h-4 w-4" aria-hidden />
-              Boutique
+              {t("offline.shop")}
             </Link>
           )}
           <Link
             href="/"
             className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/25 px-3 py-2 underline-offset-2 hover:underline"
           >
-            Feed
+            {t("offline.feed")}
           </Link>
           {(draftHint || queueCount > 0) && (
             <Link
@@ -120,7 +125,7 @@ export function OfflineBanner({ offsetForDesktopNav = false }: { offsetForDeskto
               className="inline-flex min-h-11 items-center gap-1 rounded-full bg-white/25 px-3 py-2 underline-offset-2 hover:underline"
             >
               <FilePenLine className="h-4 w-4" aria-hidden />
-              Publier
+              {t("offline.publish")}
             </Link>
           )}
         </>
@@ -128,8 +133,8 @@ export function OfflineBanner({ offsetForDesktopNav = false }: { offsetForDeskto
         <span className="inline-flex items-center gap-1.5 text-sm">
           <Wifi className="h-4 w-4" aria-hidden />
           {queueCount > 0
-            ? `Sync… ${queueCount} restante(s)`
-            : "Connexion rétablie"}
+            ? t("offline.syncing", { count: queueCount })
+            : t("offline.restored")}
         </span>
       )}
     </div>
