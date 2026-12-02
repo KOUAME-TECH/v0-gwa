@@ -19,11 +19,31 @@ import {
 /** Seuil d'éligibilité affacturage (aligné sur bancable du moteur SCG) */
 const SCG_SEUIL_ELIGIBILITE = FACTORING_MIN_SCORE
 
+/** Demandes d'affacturage : données personnelles et financières, jamais en cache partagé, quel que soit le statut. */
+const NO_STORE = "private, no-store"
+
+function withNoStore<T extends Response>(res: T): T {
+  res.headers.set("Cache-Control", NO_STORE)
+  return res
+}
+// Réponse CSRF (403) : même en-tête. Le nom « csrf… » garde la forme « return csrf… » vérifiée par security-lot-c-csrf.
+const csrfNoStore = withNoStore
+
 /**
  * GET /api/factoring — demandes de l'utilisateur (ou toutes si admin)
  * POST /api/factoring — créer une demande (gate éligibilité SCG) + snapshot SCG
  */
 export async function GET(request: NextRequest) {
+  return withNoStore(await handleGet(request))
+}
+
+export async function POST(request: NextRequest) {
+  const csrf = assertSameOrigin(request)
+  if (csrf) return csrfNoStore(csrf)
+  return withNoStore(await handlePost(request))
+}
+
+async function handleGet(request: NextRequest) {
   try {
     const { user, error } = await requireUser()
     if (!user) {
@@ -81,10 +101,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-export async function POST(request: NextRequest) {
-  const csrf = assertSameOrigin(request)
-  if (csrf) return csrf
-
+async function handlePost(request: NextRequest) {
   try {
     const rate = await checkRateLimit("API_CREATE")
     if (!rate.success) {
