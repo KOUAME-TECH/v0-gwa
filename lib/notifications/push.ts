@@ -2,6 +2,7 @@ import {
   getOneSignalAppId,
   getOneSignalRestApiKey,
 } from "@/lib/notifications/onesignal-config"
+import { createAdminClient } from "@/lib/supabase/admin"
 
 const ONESIGNAL_API_URL = "https://onesignal.com/api/v1/notifications"
 
@@ -85,30 +86,28 @@ export async function sendPushNotification(
 }
 
 export async function sendPushToUser(
-  supabase: {
-    from: (table: string) => {
-      select: (cols: string) => {
-        eq: (col: string, val: string) => {
-          maybeSingle: () => Promise<{
-            data: { onesignal_player_id?: string | null } | null
-          }>
-        }
-      }
-    }
-  },
+  // Conservé pour compatibilité des appelants : le client reçu (souvent la session de l'expéditeur) n'est PLUS utilisé
+  // pour lire onesignal_player_id (087 : colonne hors liste blanche). Lecture par service_role, côté serveur uniquement.
+  _supabase: unknown,
   userId: string,
   notification: Omit<PushNotificationPayload, "playerIds" | "externalUserIds">,
 ): Promise<PushNotificationResult> {
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("onesignal_player_id")
-    .eq("id", userId)
-    .maybeSingle()
+  let playerId: string | null = null
+  try {
+    const { data: profile } = await createAdminClient()
+      .from("profiles")
+      .select("onesignal_player_id")
+      .eq("id", userId)
+      .maybeSingle()
+    playerId = (profile as { onesignal_player_id?: string | null } | null)?.onesignal_player_id ?? null
+  } catch (err) {
+    console.error("[push] lecture onesignal_player_id impossible", err instanceof Error ? err.message : err)
+  }
 
-  if (profile?.onesignal_player_id) {
+  if (playerId) {
     return sendPushNotification({
       ...notification,
-      playerIds: [profile.onesignal_player_id],
+      playerIds: [playerId],
     })
   }
 

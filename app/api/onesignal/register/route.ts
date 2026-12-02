@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { createClient } from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
 
 export async function POST(request: Request) {
   const csrf = assertSameOrigin(request)
@@ -26,14 +27,17 @@ export async function POST(request: Request) {
       )
     }
 
-    const { data: profile, error } = await supabase
+    // onesignal_player_id n'est plus lisible/retournable avec la session membre (087, liste blanche de colonnes) :
+    // écriture par service_role APRÈS contrôle de session. L'id de la ligne vient de la session, jamais du body.
+    const admin = createAdminClient()
+    const { data: profile, error } = await admin
       .from("profiles")
       .update({
         onesignal_player_id: playerId,
         updated_at: new Date().toISOString(),
       })
       .eq("id", user.id)
-      .select("id, onesignal_player_id")
+      .select("id")
       .maybeSingle()
 
     if (error) {
@@ -47,7 +51,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: true,
       profile_id: profile?.id,
-      onesignal_player_id: profile?.onesignal_player_id,
+      onesignal_player_id: profile ? playerId : undefined,
     })
   } catch (err) {
     console.error("[onesignal/register]", err)
