@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import { Plus } from "lucide-react"
 import { GwaMark } from "@/components/brand/gwa-mark"
 import { YellyAideButton } from "@/components/yelly/yelly-aide-button"
@@ -42,7 +42,7 @@ const LINKS = [
  * Barre desktop Harmattan — disparaît au scroll bas (comme bottom nav).
  */
 export function Navigation() {
-  const pathname = usePathname() || "/"
+  const pathname = useShellPathname() || "/"
   const { t } = useI18n()
   const visible = shouldShowDesktopNav(pathname)
   const scrollHidden = useHideOnScroll(visible)

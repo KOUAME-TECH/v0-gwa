@@ -1,6 +1,6 @@
 "use client"
 
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import { BottomNav } from "@/components/bottom-nav"
 import { Navigation } from "@/components/navigation"
 import { OfflineBanner } from "@/components/layout/offline-banner"
@@ -33,7 +33,7 @@ function hydrateA11yPrefs() {
  * Téléphone : bottom nav + UI mobile inchangée.
  */
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname()
+  const pathname = useShellPathname()
   const showBottomNav = shouldShowBottomNav(pathname)
   const showDesktopNav = shouldShowDesktopNav(pathname)
 

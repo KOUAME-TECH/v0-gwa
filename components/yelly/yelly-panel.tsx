@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, useTransition } from "react"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import Link from "next/link"
 import { X, Send, LifeBuoy, Mic } from "lucide-react"
 import { YELLY_DISCLAIMER, YELLY_NAME, YELLY_TAGLINE, yellySuggestionsForRole, yellyWelcomeForRole } from "@/lib/yelly/prompt"
@@ -34,7 +34,7 @@ export function YellyPanel({
   open: boolean
   onClose: () => void
 }) {
-  const pathname = usePathname()
+  const pathname = useShellPathname()
   const [userType, setUserType] = useState<string | null>(null)
   const [lines, setLines] = useState<ChatLine[]>([
     { role: "assistant", content: yellyWelcomeForRole(null) },

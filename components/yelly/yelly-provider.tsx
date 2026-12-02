@@ -9,7 +9,8 @@ import {
   useState,
   type ReactNode,
 } from "react"
-import { usePathname, useRouter } from "next/navigation"
+import { useRouter } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import dynamic from "next/dynamic"
 import { trackYelly } from "@/lib/yelly/analytics"
 
@@ -50,7 +51,7 @@ function hideYellyChrome(pathname: string) {
  */
 export function YellyProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false)
-  const pathname = usePathname() || "/"
+  const pathname = useShellPathname() || "/"
   const router = useRouter()
   const hidden = hideYellyChrome(pathname)
 

@@ -1,5 +1,7 @@
 import type { Metadata } from "next"
 import HomeFeed from "./home-feed"
+import { HomeFirstCardView } from "@/components/feed/home-first-card"
+import { getHomeFirstCard } from "@/lib/catalog/home-first-card"
 import { pageMetadata } from "@/lib/seo/metadata"
 import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/seo/site"
 
@@ -19,7 +21,11 @@ const organizationJsonLd = {
   areaServed: ["CI", "GH", "NG", "CM"],
 }
 
-export default function HomePage() {
+// Page rendue côté serveur et revalidée chaque minute (1re carte du fil dans le HTML).
+export const revalidate = 60
+
+export default async function HomePage() {
+  const firstCard = await getHomeFirstCard()
   return (
     <>
       <script
@@ -27,7 +33,7 @@ export default function HomePage() {
         // JSON statique construit côté serveur : aucune donnée utilisateur.
         dangerouslySetInnerHTML={{ __html: JSON.stringify(organizationJsonLd) }}
       />
-      <HomeFeed />
+      <HomeFeed serverFirstCard={firstCard ? <HomeFirstCardView card={firstCard} /> : null} />
     </>
   )
 }

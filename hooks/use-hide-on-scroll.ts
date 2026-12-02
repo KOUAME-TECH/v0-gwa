@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 
 /**
  * Masque la bottom nav au scroll bas, réaffiche au scroll haut.
@@ -11,7 +11,7 @@ export function useHideOnScroll(enabled = true, threshold = 6) {
   const [hidden, setHidden] = useState(false)
   const lastY = useRef(0)
   const ticking = useRef(false)
-  const pathname = usePathname()
+  const pathname = useShellPathname()
 
   // Reset à chaque navigation
   useEffect(() => {
