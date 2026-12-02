@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import robots from "@/app/robots"
 import sitemap from "@/app/sitemap"
 import { PUBLIC_SITEMAP_PATHS, ROBOTS_DISALLOW, SITE_URL } from "@/lib/seo/site"
@@ -16,7 +16,12 @@ describe("robots et sitemap", () => {
     expect(rule.disallow).toContain("/api/")
   })
 
+  afterEach(() => vi.unstubAllEnvs())
+
   it("sitemap : seulement des pages publiques en https://mygwa.org", async () => {
+    // Test hermétique : sans variables Supabase, aucune requête réseau (pages statiques seulement).
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "")
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "")
     const entries = await sitemap()
     expect(entries.length).toBeGreaterThanOrEqual(PUBLIC_SITEMAP_PATHS.length)
     for (const e of entries) {
