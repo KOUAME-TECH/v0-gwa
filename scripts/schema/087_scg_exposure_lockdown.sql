@@ -1,6 +1,6 @@
 -- 087 — Exposition publique du Score de Confiance GWA (SCG) : fermeture (condition QA n°6, 02/12/2026).
--- NON APPLIQUÉE. Ordre : 083 → 084 → 085 → 086 → 087, puis déploiement du code qui lit le score côté serveur
--- (PAS AVANT : le code actuellement en prod lit profiles.scg_* avec la session du membre / anonyme).
+-- NON APPLIQUÉE. À appliquer STRICTEMENT APRÈS le déploiement de #71 et #73 (ordre : 083 → 084 → 085 → 086 → #70 → #71 + #73 déployés → 087 EN DERNIER).
+-- (PAS AVANT : le code antérieur à #73 lit profiles.scg_* et onesignal_player_id avec la session du membre / anonyme et casserait en 42501.)
 --
 -- Constat prod (lecture seule, 02/12/2026) :
 --   * profiles : policy profiles_select_all USING (true) + GRANT SELECT par colonnes à anon ET authenticated, dont
