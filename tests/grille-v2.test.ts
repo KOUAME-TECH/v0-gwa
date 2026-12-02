@@ -14,6 +14,8 @@ import {
   recommendTier,
   resolveCountry,
   roundRateAmount,
+  switchFromEffectiveGrid,
+  switchThresholdsFor,
   switchVolume,
   type GridParams,
 } from "@/lib/pricing/grid"
@@ -112,6 +114,28 @@ describe("grille v2 : versions et date d'effet (même règle que le SQL)", () =>
     const p = params([V("g2", 2, "active", "2026-12-03T00:00:00Z")])
     expect(gridContext(p, "FREE", "ci", at("2026-12-02T23:59:59Z"))).toBeNull()
     expect(gridContext(p, "FREE", "ci", at("2026-12-03T00:00:00Z"))?.country.grid_version).toBe(2)
+  })
+  it("seuils de bascule : avant la date = pricing_plans (250k / 1,2M programmé) ; à la date = grille (300k)", () => {
+    const p = params([V("g2", 2, "active", "2026-12-03T00:00:00Z")])
+    const catalog = [
+      { ...PLANS.FREE, switch_threshold: 250_000 },
+      { ...PLANS.STARTER, switch_threshold: 500_000 },
+      { ...PLANS.COOP_START, switch_threshold: 1_000_000 },
+    ]
+    const before = switchThresholdsFor(catalog, p, "ci", at("2026-12-02T23:59:59Z").at)
+    expect(before.effective).toMatchObject({ source: "pricing_plans", thresholds: expect.objectContaining({ FREE: 250_000, COOP_START: 1_000_000 }) })
+    expect(before.scheduled).toMatchObject({ source: "grid", version: 2, thresholds: expect.objectContaining({ FREE: 300_000, COOP_START: 1_200_000 }) })
+    const after = switchThresholdsFor(catalog, p, "ci", at("2026-12-03T00:00:00Z").at)
+    expect(after.effective).toMatchObject({ source: "grid", version: 2, thresholds: expect.objectContaining({ FREE: 300_000, COOP_START: 1_200_000 }) })
+    expect(after.scheduled).toBeNull()
+    const loaded = { code: "FREE", name: "Graine", switch_threshold: 250_000, next_plan_id: "starter-id" }
+    expect(switchFromEffectiveGrid(loaded, "grid", p, "ci", at("2026-12-02T23:59:59Z").at)).toEqual({
+      switch_threshold: 250_000, nextCode: null, nextId: "starter-id", source: "pricing_plans",
+    })
+    expect(switchFromEffectiveGrid(loaded, "grid", p, "ci", at("2026-12-03T00:00:00Z").at)).toEqual({
+      switch_threshold: 300_000, nextCode: "STARTER", nextId: null, source: "grid",
+    })
+    expect(switchFromEffectiveGrid(loaded, "legacy", p, "ci", at("2026-12-03T00:00:00Z").at).source).toBe("pricing_plans")
   })
   it("version en vigueur = active la plus récente déjà en effet ; brouillon et retirée ignorées", () => {
     const p = params([V("g2", 2, "active", PAST), V("g3", 3, "active", "2027-01-01T00:00:00Z", 300)])
@@ -330,7 +354,8 @@ describe("089 : fichiers", () => {
   it("activation : version CI v2 datée, pricing_plans dérivé de la grille, mode grid ; rollback restaure les seuils prod", () => {
     expect(act.match(/^UPDATE /gm)).toHaveLength(3)
     expect(act).toMatch(/UPDATE public\.pricing_grid_versions\s+SET status = 'active', effective_from = COALESCE\(NULLIF\(current_setting\('gwa\.grid_effective_from', TRUE\), ''\)::timestamptz, now\(\)\)[^;]*version = 2 AND status = 'draft'/)
-    expect(act).toMatch(/UPDATE public\.pricing_plans p[\s\S]*t\.switch_threshold = 300000[\s\S]*t\.switch_threshold = 1200000/)
+    expect(act).toMatch(/UPDATE public\.pricing_plans p[\s\S]*g\.effective_from <= now\(\)[\s\S]*t\.switch_threshold = 300000[\s\S]*t\.switch_threshold = 1200000/)
+    expect(act).toContain("pricing_plans.switch_threshold modifié avant la date")
     expect(rb.match(/^UPDATE /gm)).toHaveLength(3)
     expect(rb).toMatch(/SET switch_threshold = 250000[\s\S]*code = 'FREE' AND switch_threshold = 300000/)
     expect(rb).toMatch(/SET switch_threshold = 1000000[\s\S]*code = 'COOP_START' AND switch_threshold = 1200000/)

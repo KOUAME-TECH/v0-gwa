@@ -10,6 +10,7 @@ import {
   ladder,
   latestVersion,
   recommendTier,
+  switchThresholdsFor,
   switchVolume,
   type GridParams,
 } from "@/lib/pricing/grid"
@@ -185,23 +186,24 @@ export function GridV2Simulator({
 function SwitchAlignment({
   plans,
   grid,
-  versionId,
 }: {
   plans: (PricingPlanInput & { id: string })[]
   grid: GridParams
   versionId: string
 }) {
-  const list = plans.filter((plan) => {
-    const tier = ladder(grid, versionId, plan.target).find((t) => t.plan_code === planCodeOf(plan))
-    return Boolean(tier && tier.switch_threshold != null && (plan.switch_threshold ?? null) !== tier.switch_threshold)
-  })
+  const view = switchThresholdsFor(plans, grid)
+  const fmt = (n: number | null) => (n == null ? "aucun" : `${money(n)} F`)
+  const effectiveLabel =
+    view.effective.source === "grid"
+      ? `en vigueur (${view.effective.label ?? "grille"}) : Graine ${fmt(view.effective.thresholds.FREE)}, Coopérative ${fmt(view.effective.thresholds.COOP_START)}`
+      : `en vigueur (pricing_plans, avant la date d'effet) : Graine ${fmt(view.effective.thresholds.FREE)}, Coopérative ${fmt(view.effective.thresholds.COOP_START)}`
+  const scheduledLabel = view.scheduled
+    ? ` ; programmé (${view.scheduled.label ?? "grille"}${view.scheduled.effective_from ? `, ${new Intl.DateTimeFormat("fr-FR", { timeZone: "Africa/Abidjan", dateStyle: "short" }).format(new Date(view.scheduled.effective_from))}` : ""}) : Graine ${fmt(view.scheduled.thresholds.FREE)}, Coopérative ${fmt(view.scheduled.thresholds.COOP_START)}`
+    : ""
   return (
     <p className="mt-1 text-xs text-[#4B5563]">
-      {list.length
-        ? `pricing_plans n'est pas encore aligné (${list
-            .map((p) => `${p.displayName || p.name} ${money(p.switch_threshold ?? 0)} F`)
-            .join(", ")}) : l'alignement se fait à l'activation, à partir de la grille.`
-        : "Seuils de bascule : une seule source, la grille v2 ; pricing_plans en est aligné."}
+      Seuils de bascule {effectiveLabel}
+      {scheduledLabel}. Les lecteurs (bascule, reco, éditeur) suivent la version en vigueur, comme les devis.
     </p>
   )
 }
