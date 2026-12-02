@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 
 /** Écriture réservée au super administrateur et au responsable financier. */
@@ -54,10 +55,7 @@ export async function GET() {
 
     const gate = await requireAdminSection("settings")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { data, error } = await gate.admin
@@ -89,16 +87,13 @@ export async function PATCH(request: NextRequest) {
 
     const gate = await requireAdminSection("settings")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     if (!SETTINGS_WRITE_ROLES.has(gate.role.role)) {
-      return NextResponse.json(
+      return adminJson(
         { error: "Seul un responsable financier peut modifier ces montants." },
-        { status: 403 },
+        403,
       )
     }
 
