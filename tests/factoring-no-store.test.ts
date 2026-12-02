@@ -10,8 +10,12 @@ const state = {
   userType: "producteur",
   queryError: false,
   throwAdmin: false,
+  flagOn: true,
 }
 
+vi.mock("@/lib/feature-flags/server", () => ({
+  getFeatureFlag: async (k: string) => (k === "factoring" ? state.flagOn : false),
+}))
 vi.mock("@/lib/security/csrf", () => ({
   assertSameOrigin: () => (state.csrfFail ? NextResponse.json({ error: "CSRF" }, { status: 403 }) : null),
 }))
@@ -51,7 +55,7 @@ const post = (body: unknown) =>
 
 describe("/api/factoring : Cache-Control private, no-store sur tous les statuts", () => {
   beforeEach(() => {
-    Object.assign(state, { user: { id: "u1" }, csrfFail: false, rateOk: true, userType: "producteur", queryError: false, throwAdmin: false })
+    Object.assign(state, { user: { id: "u1" }, csrfFail: false, rateOk: true, userType: "producteur", queryError: false, throwAdmin: false, flagOn: true })
     vi.spyOn(console, "error").mockImplementation(() => {})
   })
 
@@ -76,6 +80,13 @@ describe("/api/factoring : Cache-Control private, no-store sur tous les statuts"
     state.throwAdmin = true
     res = await GET(get())
     expect(res.status).toBe(500)
+    expect(res.headers.get("Cache-Control")).toBe(NO_STORE)
+
+    state.throwAdmin = false
+    state.flagOn = false
+    res = await GET(get())
+    expect(res.status).toBe(503)
+    expect((await res.json()).code).toBe("FACTORING_DISABLED")
     expect(res.headers.get("Cache-Control")).toBe(NO_STORE)
   })
 

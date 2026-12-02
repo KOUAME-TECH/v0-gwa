@@ -55,10 +55,18 @@ describe("Rendu serveur : le score est dans le HTML du composant (pas d'attente 
     expect(html).toContain("137 / 1000")
   })
 
-  it("/affacturage : carte d'éligibilité et score dès renderToString", () => {
+  it("/affacturage : carte de score dès renderToString (libellé « Votre score »)", () => {
     const html = renderToString(createElement(AffacturageScreen, { initialScg: scg }))
-    expect(html).toContain("Votre éligibilité")
+    expect(html).toContain("Votre score")
     expect(html).toContain("137 / 1000")
+    expect(html).not.toContain("Votre éligibilité")
+  })
+
+  it("/affacturage drapeau éteint : « Service indisponible », pas de formulaire", () => {
+    const html = renderToString(createElement(AffacturageScreen, { initialScg: scg, serviceDisabled: true }))
+    expect(html).toContain("Service indisponible")
+    expect(html).toContain('data-testid="affacturage-indisponible"')
+    expect(html).not.toContain("Votre score")
   })
 
   it("profil jamais calculé : « Pas encore calculé », jamais « 0 / 1000 »", () => {

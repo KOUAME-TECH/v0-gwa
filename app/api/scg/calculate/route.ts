@@ -7,6 +7,13 @@ import { aggregateProducerData } from "@/lib/scg/aggregate"
 import { calculateSCG } from "@/lib/scg/engine"
 import { scgNextAllowedAt } from "@/lib/scg/cooldown"
 import { persistScgResult } from "@/lib/scg/persist"
+import {
+  SCG_FORCE_AUDIT_ACTION,
+  SCG_FORCE_REASON_MIN,
+  canForceScgRecalc,
+  normalizeForceReason,
+} from "@/lib/scg/force"
+import { resolveClientIpOrNull } from "@/lib/security/client-ip"
 
 /**
  * POST /api/scg/calculate
@@ -17,9 +24,13 @@ import { persistScgResult } from "@/lib/scg/persist"
  *  - cooldown : si le dernier scg_scores du profil cible est un 5c-v1 de moins de 24 h,
  *    aucune écriture : 429 + Retry-After. Le dernier snapshot est lu en service role APRÈS
  *    le contrôle de session ;
- *  - `force: true` n'est honoré que pour un admin actif ; pour les autres il est ignoré
- *    (le cooldown s'applique).
+ *  - `force: true` d'un non-admin est ignoré (le cooldown s'applique) ;
+ *  - `force: true` d'un admin : réservé au super_admin (sinon 403 SCG_FORCE_FORBIDDEN),
+ *    motif `reason` d'au moins 10 caractères obligatoire (sinon 400 SCG_FORCE_REASON_REQUIRED),
+ *    et une ligne `scg_force_recalculate` dans audit_logs avant le calcul (échec fermé).
  */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export async function POST(request: NextRequest) {
   const csrf = assertSameOrigin(request)
   if (csrf) return csrf
@@ -37,7 +48,7 @@ export async function POST(request: NextRequest) {
     const admin = createAdminClient()
     const { data: adminRole, error: adminRoleError } = await admin
       .from("admin_roles")
-      .select("id")
+      .select("id, role")
       .eq("user_id", user.id)
       .eq("is_active", true)
       .limit(1)
@@ -67,10 +78,45 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Accès refusé" }, { status: 403 })
       }
       targetUserId = String(body.userId)
+      if (!UUID_RE.test(targetUserId)) {
+        return NextResponse.json({ error: "Profil cible invalide" }, { status: 400 })
+      }
     }
 
     const force = isAdmin && body?.force === true
-    if (!force) {
+    if (force) {
+      if (!canForceScgRecalc((adminRole as { role?: string | null }).role)) {
+        return NextResponse.json(
+          { error: "Recalcul forcé réservé au super administrateur.", code: "SCG_FORCE_FORBIDDEN" },
+          { status: 403 },
+        )
+      }
+      const reason = normalizeForceReason(body?.reason)
+      if (!reason) {
+        return NextResponse.json(
+          {
+            error: `Motif obligatoire (au moins ${SCG_FORCE_REASON_MIN} caractères) pour un recalcul forcé.`,
+            code: "SCG_FORCE_REASON_REQUIRED",
+          },
+          { status: 400 },
+        )
+      }
+      const { error: auditError } = await admin.from("audit_logs").insert({
+        action: SCG_FORCE_AUDIT_ACTION,
+        user_id: user.id,
+        target_id: targetUserId,
+        target_type: "profile",
+        metadata: { reason, role: "super_admin" },
+        ip_address: resolveClientIpOrNull(request.headers),
+        user_agent: request.headers.get("user-agent")?.slice(0, 500) || null,
+        severity: "warning",
+      })
+      if (auditError) {
+        // Pas de recalcul forcé sans trace.
+        console.error("[api/scg/calculate] audit force", auditError.message)
+        return NextResponse.json({ error: "Journalisation impossible, recalcul annulé" }, { status: 500 })
+      }
+    } else {
       const { data: latest, error: latestError } = await admin
         .from("scg_scores")
         .select("model_version, created_at")

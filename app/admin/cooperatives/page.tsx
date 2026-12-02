@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react"
 import Link from "next/link"
-import { createClient } from "@/lib/supabase/client"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -33,20 +32,20 @@ export default function AdminCooperativesPage() {
   const load = async () => {
     setLoading(true)
     setError(null)
-    const supabase = createClient()
-    const { data, error: err } = await supabase
-      .from("cooperatives")
-      .select(
-        "id, name, sector, city, country, is_verified, phone, email, created_at, validation_status",
-      )
-      .order("created_at", { ascending: false })
-      .limit(200)
-
-    if (err) {
-      setError(err.message)
+    // Lecture via l'API admin (rôle vérifié + service role), plus de requête en session.
+    try {
+      const res = await fetch("/api/admin/cooperatives", { cache: "no-store" })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(body?.error || `Lecture impossible (HTTP ${res.status})`)
+        setRows([])
+      } else {
+        setRows((body.cooperatives as CoopRow[]) || [])
+      }
+    } catch (err) {
+      console.error("[admin/cooperatives]", err)
+      setError("Lecture des coopératives impossible")
       setRows([])
-    } else {
-      setRows((data as CoopRow[]) || [])
     }
     setLoading(false)
   }
@@ -58,17 +57,15 @@ export default function AdminCooperativesPage() {
   async function qualify(id: string) {
     if (!window.confirm("Marquer cette coopérative comme vérifiée / qualifiée ?")) return
     setBusy(id)
-    const supabase = createClient()
-    const { error: err } = await supabase
-      .from("cooperatives")
-      .update({
-        is_verified: true,
-        validation_status: "qualified",
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", id)
-    if (err) {
-      toast.error(err.message)
+    // L'UPDATE en session était bloqué sans message par la RLS (gérant seulement).
+    const res = await fetch(`/api/admin/cooperatives/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "qualify" }),
+    }).catch(() => null)
+    const body = res ? await res.json().catch(() => ({})) : {}
+    if (!res || !res.ok) {
+      toast.error(body?.error || "Validation impossible")
     } else {
       toast.success("Coopérative qualifiée")
       void load()

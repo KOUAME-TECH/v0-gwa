@@ -38,12 +38,20 @@ describe("permissions back-office features", () => {
     expect(canToggleFeatureFlag("support", "video_calls")).toBe(false)
   })
 
+  it("factoring : un admin non super_admin ne peut pas le rallumer", () => {
+    expect(canToggleFeatureFlag("super_admin", "factoring")).toBe(true)
+    expect(canToggleFeatureFlag("admin", "factoring")).toBe(false)
+    expect(canToggleFeatureFlag("finance_admin", "factoring")).toBe(false)
+    expect(canToggleFeatureFlag("moderator", "factoring")).toBe(false)
+  })
+
   it("UX : un admin simple ne voit pas les interrupteurs réglementés", () => {
-    const rows = [{ name: "wallet" }, { name: "internal_wallet" }, { name: "video_calls" }]
+    const rows = [{ name: "wallet" }, { name: "internal_wallet" }, { name: "factoring" }, { name: "video_calls" }]
     expect(visibleFeatureFlags(rows, "admin").map((f) => f.name)).toEqual(["video_calls"])
     expect(visibleFeatureFlags(rows, "super_admin").map((f) => f.name)).toEqual([
       "wallet",
       "internal_wallet",
+      "factoring",
       "video_calls",
     ])
   })
@@ -162,6 +170,14 @@ describe("PATCH /api/admin/features", () => {
     const { PATCH } = await import("@/app/api/admin/features/route")
     state.role = "admin"
     expect((await PATCH(patch({ name: "wallet", is_active_public: true }))).status).toBe(403)
+    expect(ops.filter((o) => o.kind === "update")).toHaveLength(0)
+  })
+
+  it("403 : un admin simple ne peut pas rallumer le drapeau factoring", async () => {
+    const { PATCH } = await import("@/app/api/admin/features/route")
+    state.role = "admin"
+    state.row = { name: "factoring", is_active_public: false, is_active_beta: false, description: null }
+    expect((await PATCH(patch({ name: "factoring", is_active_public: true }))).status).toBe(403)
     expect(ops.filter((o) => o.kind === "update")).toHaveLength(0)
   })
 
