@@ -707,17 +707,17 @@ function MarketplaceContent({ hasServerHero = false }: { hasServerHero?: boolean
         <div className="gwa-shell-wide flex gap-2 px-3 md:px-5 pb-2">
           <div className="flex-1 relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder="Rechercher..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-10 bg-muted/50 border-0 h-9 rounded-xl text-sm placeholder:text-[#4B5563]" />
+            <Input type="search" aria-label="Rechercher un produit" placeholder="Rechercher..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
+              className="pl-10 bg-muted/50 border-0 h-11 rounded-xl text-sm placeholder:text-[#4B5563]" />
             {searchTerm && (
-              <button type="button" onClick={() => setSearchTerm("")} className="absolute right-3 top-1/2 -translate-y-1/2" aria-label="Effacer la recherche">
+              <button type="button" onClick={() => setSearchTerm("")} className="absolute right-1 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center" aria-label="Effacer la recherche">
                 <X className="h-4 w-4 text-[#4B5563]" />
               </button>
             )}
           </div>
           <Sheet open={showFilters} onOpenChange={setShowFilters}>
             <SheetTrigger asChild>
-              <Button variant="outline" size="icon" className="h-9 w-9 relative shrink-0 rounded-xl border-0 bg-muted/50" aria-label="Filtres">
+              <Button variant="outline" size="icon" className="h-11 w-11 relative shrink-0 rounded-xl border-0 bg-muted/50" aria-label="Filtres">
                 <SlidersHorizontal className="h-4 w-4" />
                 {activeFiltersCount > 0 && (
                   <span className="absolute -top-1 -right-1 w-4 h-4 bg-[#2F7D32] text-white text-[9px] rounded-full flex items-center justify-center">{activeFiltersCount}</span>

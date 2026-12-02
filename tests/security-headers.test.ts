@@ -59,22 +59,54 @@ describe("Cache-Control private, no-store", () => {
 })
 
 describe("CSP connect-src", () => {
-  it("autorise Sentry et GeniusPay sans retirer l'existant", async () => {
+  async function csp() {
     const all = await rules()
-    const csp = headerFor(all, "/(.*)", "Content-Security-Policy") || ""
-    const connect = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("connect-src")) || ""
-    const sources = connect.split(/\s+/)
+    return headerFor(all, "/(.*)", "Content-Security-Policy") || ""
+  }
+  function directive(policy: string, name: string): string[] {
+    const d = policy.split(";").map((x) => x.trim()).find((x) => x.startsWith(name)) || ""
+    return d.split(/\s+/).slice(1)
+  }
+
+  it("garde uniquement les domaines appelés par le navigateur", async () => {
+    const sources = directive(await csp(), "connect-src")
     for (const s of [
       "'self'",
       "https://*.supabase.co",
       "wss://*.supabase.co",
+      "https://onesignal.com",
+      "https://*.onesignal.com",
+      "https://api.onesignal.com",
       "https://*.sentry.io",
       "https://*.ingest.sentry.io",
-      "https://*.geniuspay.ci",
     ]) {
       expect(sources).toContain(s)
     }
-    expect(csp).toMatch(/object-src 'none'/)
-    expect(csp).not.toMatch(/unsafe-eval/)
+  })
+
+  it("retire les domaines appelés seulement côté serveur ou trop larges", async () => {
+    const sources = directive(await csp(), "connect-src")
+    for (const s of [
+      "https://api.openai.com",
+      "https://api.groq.com",
+      "https://*.vercel.app",
+      "https://*.upstash.io",
+      "https://api.open-meteo.com",
+      "https://nominatim.openstreetmap.org",
+      "https://*.geniuspay.ci",
+    ]) {
+      expect(sources).not.toContain(s)
+    }
+  })
+
+  it("garde object-src none, sans unsafe-eval", async () => {
+    const policy = await csp()
+    expect(policy).toMatch(/object-src 'none'/)
+    expect(policy).not.toMatch(/unsafe-eval/)
+  })
+
+  it("documente le maintien d'unsafe-inline (décision validée)", async () => {
+    const policy = await csp()
+    expect(directive(policy, "script-src")).toContain("'unsafe-inline'")
   })
 })

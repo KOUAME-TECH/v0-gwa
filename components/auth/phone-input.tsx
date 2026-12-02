@@ -46,6 +46,8 @@ export function PhoneInput({
       </select>
       <Input
         type="tel"
+        id="gwa-phone-input"
+        aria-label="Numéro de téléphone"
         inputMode="tel"
         autoComplete="tel-national"
         placeholder={countryCode === "ci" ? "07 XX XX XX XX" : "Numéro mobile"}

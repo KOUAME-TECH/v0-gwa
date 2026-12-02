@@ -3,6 +3,7 @@
 // Prefer Upstash Redis when KV_* env vars are present (Vercel Marketplace).
 
 import { headers } from "next/headers"
+import * as Sentry from "@sentry/nextjs"
 import { resolveClientIp } from "@/lib/security/client-ip"
 import {
   hasUpstash,
@@ -135,26 +136,57 @@ function rateLimitMemory(
   }
 }
 
+const isProduction = () => process.env.NODE_ENV === "production"
+
+let missingUpstashReported = false
+
+/**
+ * Production sans Upstash : on garde le repli en mémoire (ne pas bloquer l'OTP de connexion
+ * tant que la présence des variables KV_* / UPSTASH_* sur Vercel n'est pas confirmée), mais le
+ * manque est signalé UNE fois par instance : console.error + Sentry (message fixe, aucune donnée
+ * personnelle, aucune clé de limitation).
+ */
+function reportMissingUpstashOnce(): void {
+  if (missingUpstashReported) return
+  missingUpstashReported = true
+  const message =
+    "[rate-limit] Upstash absent en production : repli en mémoire (limite par instance seulement). Configurer KV_REST_API_URL/TOKEN ou UPSTASH_REDIS_REST_URL/TOKEN sur Vercel."
+  console.error(message)
+  try {
+    Sentry.captureMessage("rate-limit: Upstash absent en production", "error")
+  } catch {
+    /* Sentry indisponible : le console.error suffit */
+  }
+}
+
+/** Réservé aux tests : réarme le signalement « une fois par instance ». */
+export function __resetRateLimitReportForTests(): void {
+  missingUpstashReported = false
+}
+
+function failClosed(): RateLimitResult {
+  return { success: false, remaining: 0, resetAt: Date.now() + 60_000, blocked: true }
+}
+
 export async function rateLimit(
   key: string,
   config: RateLimitConfig,
 ): Promise<RateLimitResult> {
+  const configured = hasUpstash()
   try {
     const redisResult = await rateLimitRedis(key, config)
     if (redisResult) return redisResult
-  } catch (err) {
-    console.error("[rate-limit] upstash fallback", err)
-    // Fail-closed en prod seulement si Redis est configuré mais indisponible.
-    // Sans variables KV_*/UPSTASH_*, on reste sur le repli mémoire (fail-open intra-instance).
-    if (process.env.NODE_ENV === "production" && hasUpstash()) {
-      return {
-        success: false,
-        remaining: 0,
-        resetAt: Date.now() + 60_000,
-        blocked: true,
-      }
+    // Upstash configuré mais réponse vide (null) : fail-closed en production.
+    if (configured && isProduction()) {
+      console.error("[rate-limit] upstash a répondu null : requête refusée (fail-closed)")
+      return failClosed()
     }
+  } catch (err) {
+    console.error("[rate-limit] upstash en erreur", err instanceof Error ? err.message : "erreur")
+    // Upstash configuré mais en erreur : fail-closed (429) en production.
+    if (configured && isProduction()) return failClosed()
   }
+  if (!configured && isProduction()) reportMissingUpstashOnce()
   return rateLimitMemory(key, config)
 }
 

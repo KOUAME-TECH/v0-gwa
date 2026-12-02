@@ -24,9 +24,15 @@ const securityHeaders = [
       "media-src 'self' blob: https:",
       "font-src 'self' data:",
       "style-src 'self' 'unsafe-inline' https://onesignal.com https://cdn.onesignal.com",
-      // unsafe-inline: Next inline + OneSignal SDK. Éviter unsafe-eval (retiré).
+      // 'unsafe-inline' conservé (script et style), volontairement : un nonce impose un rendu
+      // dynamique de CHAQUE page (fin du cache 60 s de /marketplace et /produit, incompatible avec
+      // inlineCss et la PR perf), le SRI ne couvre pas les scripts inline de Next, et OneSignal
+      // injecte du style en ligne. 'unsafe-eval' reste interdit. Voir docs/csp-decision.md.
       "script-src 'self' 'unsafe-inline' https://cdn.onesignal.com https://onesignal.com https://api.onesignal.com",
-      "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://onesignal.com https://*.onesignal.com https://api.onesignal.com https://api.open-meteo.com https://*.upstash.io https://nominatim.openstreetmap.org https://api.openai.com https://api.groq.com https://*.vercel.app https://*.sentry.io https://*.ingest.sentry.io https://*.geniuspay.ci",
+      // connect-src : uniquement ce que le NAVIGATEUR appelle (Supabase, OneSignal, Sentry).
+      // Météo, géocodage, LLM, Upstash et GeniusPay sont appelés côté serveur ; le paiement
+      // GeniusPay est une redirection de page (window.location), pas un fetch/iframe.
+      "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://onesignal.com https://*.onesignal.com https://api.onesignal.com https://*.sentry.io https://*.ingest.sentry.io",
       "frame-src 'self' https://www.openstreetmap.org",
       "worker-src 'self' blob:",
       "manifest-src 'self'",
@@ -57,6 +63,8 @@ const nextConfig = {
   experimental: {
     optimizePackageImports: ["lucide-react", "date-fns"],
     optimizeCss: true,
+    // 404 légère (app/global-not-found.tsx), sans le shell du layout racine.
+    globalNotFound: true,
     // Le même CSS, écrit dans la page, pour ne plus attendre un fichier séparé.
     inlineCss: true,
   },

@@ -8,6 +8,7 @@ import { shouldShowBottomNav } from "@/lib/navigation/shell-routes"
 import { isSellerRole } from "@/lib/dashboard/routing"
 import { useHideOnScroll } from "@/hooks/use-hide-on-scroll"
 import { useNavBadges } from "@/hooks/use-nav-badges"
+import { useI18n } from "@/components/i18n/i18n-provider"
 
 interface NavItem {
   href: string
@@ -20,6 +21,7 @@ interface NavItem {
 
 export function BottomNav() {
   const pathname = usePathname()
+  const { t } = useI18n()
   const visible = shouldShowBottomNav(pathname)
   const scrollHidden = useHideOnScroll(visible)
   const {
@@ -76,32 +78,32 @@ export function BottomNav() {
   }
 
   const navItems: NavItem[] = [
-    { href: "/", icon: Home, label: "Accueil", world: "social" },
+    { href: "/", icon: Home, label: t("nav.home"), world: "social" },
     {
       href: "/marketplace",
       icon: Store,
-      label: "Boutique",
+      label: t("nav.shop"),
       world: "commerce",
       badge: ordersCount > 0 ? ordersCount : undefined,
     },
     {
       href: isSeller ? "/publier" : "/recherche",
       icon: isSeller ? Plus : Search,
-      label: isSeller ? "Publier" : "Explorer",
+      label: isSeller ? t("nav.publish") : t("nav.explore"),
       world: "social",
       isCenter: true,
     },
     {
       href: "/messages",
       icon: MessageCircle,
-      label: "Messages",
+      label: t("nav.messages"),
       world: "messaging",
       badge: unreadMessages > 0 ? unreadMessages : undefined,
     },
     {
       href: user ? "/profil" : "/auth/login",
       icon: User,
-      label: user ? "Profil" : "Connexion",
+      label: user ? t("nav.profile") : t("nav.login"),
       world: "profile",
       badge: unreadNotifications > 0 ? unreadNotifications : undefined,
     },

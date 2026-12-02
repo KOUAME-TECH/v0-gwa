@@ -9,27 +9,30 @@ import { useHideOnScroll } from "@/hooks/use-hide-on-scroll"
 import { useNavBadges } from "@/hooks/use-nav-badges"
 import { shouldShowDesktopNav } from "@/lib/navigation/shell-routes"
 import { cn } from "@/lib/utils"
+import { useI18n } from "@/components/i18n/i18n-provider"
+import { LanguageSwitcher } from "@/components/i18n/language-switcher"
+import type { MessageKey } from "@/lib/i18n/dictionaries"
 
 const LINKS = [
-  { href: "/", label: "Accueil", match: (p: string) => p === "/" },
+  { href: "/", label: "nav.home" as MessageKey, match: (p: string) => p === "/" },
   {
     href: "/marketplace",
-    label: "Boutique",
+    label: "nav.shop" as MessageKey,
     match: (p: string) => p.startsWith("/marketplace") || p.startsWith("/produit"),
   },
   {
     href: "/recherche",
-    label: "Explorer",
+    label: "nav.explore" as MessageKey,
     match: (p: string) => p.startsWith("/recherche"),
   },
   {
     href: "/messages",
-    label: "Messages",
+    label: "nav.messages" as MessageKey,
     match: (p: string) => p.startsWith("/messages"),
   },
   {
     href: "/profil",
-    label: "Profil",
+    label: "nav.profile" as MessageKey,
     match: (p: string) =>
       p.startsWith("/profil") || p.startsWith("/notifications") || p.startsWith("/favoris"),
   },
@@ -40,6 +43,7 @@ const LINKS = [
  */
 export function Navigation() {
   const pathname = usePathname() || "/"
+  const { t } = useI18n()
   const visible = shouldShowDesktopNav(pathname)
   const scrollHidden = useHideOnScroll(visible)
   const { unreadMessages } = useNavBadges({ enabled: visible })
@@ -84,7 +88,7 @@ export function Navigation() {
                     : undefined
                 }
               >
-                {label}
+                {t(label)}
                 {showMsgBadge ? (
                   <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#1DA1F2] text-white text-[10px] font-bold flex items-center justify-center">
                     {unreadMessages > 99 ? "99+" : unreadMessages}
@@ -102,6 +106,7 @@ export function Navigation() {
         </nav>
 
         <div className="flex shrink-0 items-center gap-3">
+          <LanguageSwitcher />
           <YellyAideButton source="desktop_nav" />
           <Link
             href="/marketplace?digest=1"
@@ -116,7 +121,7 @@ export function Navigation() {
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#1F5C2E] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#184a25]"
           >
             <Plus className="h-4 w-4" strokeWidth={2.5} />
-            Publier
+            {t("nav.publish")}
           </Link>
         </div>
       </div>

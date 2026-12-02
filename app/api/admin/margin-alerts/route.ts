@@ -13,7 +13,16 @@ const MAX_ALERTS_RETURNED = 10
  * lecture en service role APRÈS le contrôle de rôle. Ne lit aucune colonne de profiles.
  * Aucun nom, e-mail ni téléphone dans la réponse : numéro de commande, offre, montants.
  */
+/** Données financières admin : jamais en cache partagé, quel que soit le statut. */
+const NO_STORE = "private, no-store"
+
 export async function GET(request: NextRequest) {
+  const res = await handleGet(request)
+  res.headers.set("Cache-Control", NO_STORE)
+  return res
+}
+
+async function handleGet(request: NextRequest) {
   try {
     const rate = await checkRateLimit("API_CREATE")
     if (!rate.success) {
