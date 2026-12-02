@@ -52,23 +52,65 @@ export function roundFcfa(value: number): number {
   return Math.round(value)
 }
 
+/**
+ * Règle du surplus au-dessus du seuil de franchise (platform_settings.franchise_surplus_mode).
+ * - "legacy" (défaut) : comportement historique. Coopératives : franchise_surplus_rate ; producteurs : 0.
+ * - "commission_minus_1pt" : surplus = commission du palier − 1 point (plancher 0), producteurs et coopératives.
+ */
+export type FranchiseSurplusMode = "legacy" | "commission_minus_1pt"
+
+export type QuoteOptions = {
+  /** Mode "legacy" : surplus des coopératives (platform_settings.franchise_surplus_rate). */
+  franchiseSurplusRate?: number | null
+  /** Absent ou inconnu = "legacy". */
+  franchiseSurplusMode?: FranchiseSurplusMode | null
+  /** Frais acheteur fixes de platform_settings : passent devant ceux du plan (COALESCE SQL). */
+  buyerServiceFeeFixed?: number | null
+}
+
+export function normalizeSurplusMode(value: unknown): FranchiseSurplusMode {
+  return value === "commission_minus_1pt" ? "commission_minus_1pt" : "legacy"
+}
+
+/** Taux de surplus du mode commission − 1 point : commission_rate (4 décimales) − 0,01, plancher 0. */
+export function derivedSurplusRate(commissionRate: number): number {
+  const bp = Math.round((Number(commissionRate) || 0) * 10_000)
+  return Math.max(0, bp - 100) / 10_000
+}
+
+/** ROUND((prix − seuil) × (commission − 1 pt)) en arithmétique entière, comme ROUND(numeric) Postgres. */
+export function derivedSurplusAmount(excess: number, commissionRate: number): number {
+  const bp = Math.round((Number(commissionRate) || 0) * 10_000)
+  return Math.floor((Math.max(0, excess) * Math.max(0, bp - 100) + 5_000) / 10_000)
+}
+
 export function quotePricing(
   plan: PricingPlanInput,
   productPrice: number,
-  options?: { franchiseSurplusRate?: number | null },
+  options?: QuoteOptions,
 ): PricingQuote {
   const price = roundFcfa(Math.max(0, productPrice))
   const rate = Number(plan.commission_rate) || 0
   const threshold = Number(plan.franchise_threshold) || 0
   const cap = Number(plan.franchise_cap) || 0
   const franchiseApplied = threshold > 0 && cap > 0 && price > threshold
-  const surplusRate =
+  const derived = normalizeSurplusMode(options?.franchiseSurplusMode) === "commission_minus_1pt"
+  const legacyRate =
     plan.target === "cooperative" ? Math.max(0, Number(options?.franchiseSurplusRate) || 0) : 0
-  const sellerCommission = franchiseApplied
-    ? roundFcfa(cap) + roundFcfa((price - threshold) * surplusRate)
-    : roundFcfa(price * rate)
+  const surplus = !franchiseApplied
+    ? 0
+    : derived
+      ? derivedSurplusAmount(price - threshold, rate)
+      : legacyRate > 0
+        ? roundFcfa((price - threshold) * legacyRate)
+        : 0
+  const sellerCommission = franchiseApplied ? roundFcfa(cap) + surplus : roundFcfa(price * rate)
+  const buyerFixed =
+    options?.buyerServiceFeeFixed == null
+      ? Number(plan.buyer_service_fee_fixed) || 0
+      : Number(options.buyerServiceFeeFixed) || 0
   const buyerFee = roundFcfa(
-    (Number(plan.buyer_service_fee_fixed) || 0) +
+    buyerFixed +
       price * (Number(plan.buyer_service_fee_rate) || 0),
   )
   return {
@@ -86,8 +128,9 @@ export function simulateMargin(
   plan: PricingPlanInput,
   productPrice: number,
   aggregator: { rate: number; fixed: number; alertBelow: number },
+  options?: QuoteOptions,
 ): MarginSimulation {
-  const quote = quotePricing(plan, productPrice)
+  const quote = quotePricing(plan, productPrice, options)
   const aggregatorFee = roundFcfa(quote.total_amount * aggregator.rate + aggregator.fixed)
   const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee
   return {

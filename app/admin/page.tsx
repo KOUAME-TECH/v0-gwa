@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { MarginAlertCard } from "@/components/admin/margin-alert-card"
 import {
   Users,
   Package,
@@ -228,6 +229,8 @@ export default function AdminDashboardPage() {
             : "Rien en attente — bonne journée"}
         </p>
       </div>
+
+      <MarginAlertCard />
 
       <Card className="border-[#1F5C2E]/20">
         <CardContent className="p-4 flex flex-wrap items-center gap-3">

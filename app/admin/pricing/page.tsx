@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { simulateMargin, type PricingPlanInput, type PricingTarget } from "@/lib/pricing/quote"
+import type { PricingPlanInput, PricingTarget } from "@/lib/pricing/quote"
+import { MarginSimulatorTables } from "@/components/admin/margin-simulator-tables"
+import type { PlatformPricing } from "@/lib/pricing/margin-simulator"
 
 type Plan = PricingPlanInput & {
   id: string
@@ -26,11 +28,16 @@ type AuditRow = {
   after_state: unknown
 }
 
-const PRESETS = [30_000, 100_000, 500_000]
+/** Valeurs d'attente avant la réponse de l'API : la vraie valeur vient de pricing_settings. */
 const EMPTY_SETTINGS: Settings = {
-  aggregator_rate: 0.03,
-  aggregator_fixed: 50,
-  margin_alert_fcfa: 2000,
+  aggregator_rate: 0,
+  aggregator_fixed: 0,
+  margin_alert_fcfa: 0,
+}
+const EMPTY_PLATFORM: PlatformPricing = {
+  buyerServiceFeeFixed: null,
+  franchiseSurplusRate: 0,
+  surplusMode: "legacy",
 }
 
 function money(n: number) {
@@ -99,7 +106,7 @@ function PlanEditor({
           step="0.0001"
           onChange={(value) => setDraft({ ...draft, commission_rate: Number(value) || 0 })}
         />
-        <Field label="Frais acheteur fixes" value={draft.buyer_service_fee_fixed} onChange={(value) => setDraft({ ...draft, buyer_service_fee_fixed: Number(value) || 0 })} />
+        <Field label="Frais acheteur fixes (sans effet si le réglage plateforme existe)" value={draft.buyer_service_fee_fixed} onChange={(value) => setDraft({ ...draft, buyer_service_fee_fixed: Number(value) || 0 })} />
         <Field
           label="Frais acheteur (taux)"
           value={draft.buyer_service_fee_rate}
@@ -155,6 +162,8 @@ export default function AdminPricingPage() {
   const [plans, setPlans] = useState<Plan[]>([])
   const [settings, setSettings] = useState<Settings>(EMPTY_SETTINGS)
   const [audit, setAudit] = useState<AuditRow[]>([])
+  const [platform, setPlatform] = useState<PlatformPricing>(EMPTY_PLATFORM)
+  const [loaded, setLoaded] = useState(false)
   const [basket, setBasket] = useState(100_000)
   const [error, setError] = useState("")
 
@@ -169,6 +178,8 @@ export default function AdminPricingPage() {
     setPlans(data.plans || [])
     if (data.settings) setSettings(data.settings)
     setAudit(data.audit || [])
+    if (data.platform) setPlatform(data.platform)
+    setLoaded(true)
   }, [])
 
   useEffect(() => {
@@ -244,46 +255,16 @@ export default function AdminPricingPage() {
         <Button variant="secondary" onClick={saveSettings}>
           Enregistrer les paramètres du simulateur
         </Button>
-        <div className="overflow-x-auto rounded-2xl border bg-white">
-          <table className="w-full min-w-[760px] text-left text-sm">
-            <thead className="bg-[#F7F4EE] text-xs uppercase text-[#4B5563]">
-              <tr>
-                <th className="px-3 py-2">Offre</th>
-                <th className="px-3 py-2">Panier</th>
-                <th className="px-3 py-2">Commission</th>
-                <th className="px-3 py-2">Frais acheteur</th>
-                <th className="px-3 py-2">Total payé</th>
-                <th className="px-3 py-2">Agrégateur</th>
-                <th className="px-3 py-2">Marge nette</th>
-              </tr>
-            </thead>
-            <tbody>
-              {plans.flatMap((plan) =>
-                [...PRESETS, basket].filter((value, index, all) => all.indexOf(value) === index).map((amount) => {
-                  const row = simulateMargin(plan, amount, {
-                    rate: Number(settings.aggregator_rate),
-                    fixed: Number(settings.aggregator_fixed),
-                    alertBelow: Number(settings.margin_alert_fcfa),
-                  })
-                  return (
-                    <tr key={`${plan.id}-${amount}`} className="border-t">
-                      <td className="px-3 py-2 font-medium">{plan.name}</td>
-                      <td className="px-3 py-2">{money(amount)}</td>
-                      <td className="px-3 py-2">{money(row.seller_commission)}</td>
-                      <td className="px-3 py-2">{money(row.buyer_service_fee)}</td>
-                      <td className="px-3 py-2">{money(row.total_amount)}</td>
-                      <td className="px-3 py-2">{money(row.aggregator_fee)}</td>
-                      <td className={`px-3 py-2 font-semibold ${row.margin_alert ? "text-red-700" : "text-[#1F5C2E]"}`}>
-                        {money(row.gwa_net_margin)}
-                        {row.margin_alert ? " — sous le seuil" : ""}
-                      </td>
-                    </tr>
-                  )
-                }),
-              )}
-            </tbody>
-          </table>
-        </div>
+        {loaded ? <MarginSimulatorTables
+          plans={plans}
+          aggregator={{
+            rate: Number(settings.aggregator_rate),
+            fixed: Number(settings.aggregator_fixed),
+            alertBelow: Number(settings.margin_alert_fcfa),
+          }}
+          platform={platform}
+          basket={basket}
+        /> : <p className="text-sm text-[#6B7280]">Chargement des valeurs de la base…</p>}
       </section>
 
       <section className="space-y-2">

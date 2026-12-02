@@ -1,4 +1,4 @@
-import { quotePricing, type PricingPlanInput } from "@/lib/pricing/quote"
+import { quotePricing, type FranchiseSurplusMode, type PricingPlanInput } from "@/lib/pricing/quote"
 
 export type SellerPlanRates = Pick<
   PricingPlanInput,
@@ -13,6 +13,8 @@ export type SellerPlanRates = Pick<
 export type PlatformFeeSettings = {
   buyer_service_fee_fixed?: number | null
   franchise_surplus_rate?: number | null
+  /** Absent ou "legacy" : règle historique (prix inchangés). */
+  franchise_surplus_mode?: FranchiseSurplusMode | null
 }
 
 export type OrderTotals = {
@@ -50,7 +52,10 @@ export function calculateOrderTotals(
       switch_threshold: null,
     },
     unit * qty,
-    { franchiseSurplusRate: platformSettings.franchise_surplus_rate },
+    {
+      franchiseSurplusRate: platformSettings.franchise_surplus_rate,
+      franchiseSurplusMode: platformSettings.franchise_surplus_mode,
+    },
   )
   return {
     baseAmount: quote.product_price,
