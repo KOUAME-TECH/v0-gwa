@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { requireAdminAction } from "@/lib/auth/require-admin"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
+import { factoringDisabledResponse, isFactoringEnabled } from "@/lib/factoring/flag"
 
 type Ctx = { params: Promise<{ id: string }> }
 
@@ -13,6 +14,8 @@ const STATUS_BY_ACTION: Record<string, "approved" | "rejected" | "disbursed"> = 
 /**
  * PATCH /api/admin/factoring/[id]
  * Décision admin (approve / reject / disburse) + notes — service role + admin actif.
+ * Drapeau `factoring` éteint : approve et disburse → 503 FACTORING_DISABLED ;
+ * reject reste possible pour solder la file existante.
  */
 export async function PATCH(request: NextRequest, context: Ctx) {
   try {
@@ -55,6 +58,10 @@ export async function PATCH(request: NextRequest, context: Ctx) {
         { error: "action requise: approve|reject|disburse" },
         { status: 400 },
       )
+    }
+
+    if (action !== "reject" && !(await isFactoringEnabled())) {
+      return factoringDisabledResponse()
     }
 
     const { data: existing } = await gate.admin

@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation"
 import { readServerSession } from "@/lib/auth/server-session"
 import { loadOwnProfile } from "@/lib/profile/self"
+import { isFactoringEnabled } from "@/lib/factoring/flag"
 import AffacturageScreen from "./affacturage-screen"
 
 export const dynamic = "force-dynamic"
@@ -18,6 +19,11 @@ export default async function AffacturagePage() {
 
   if (session.kind === "anonymous" || !session.user) {
     redirect("/auth/login?redirect=%2Faffacturage")
+  }
+
+  // Drapeau `factoring` éteint → écran « service indisponible », sans appel API.
+  if (!(await isFactoringEnabled())) {
+    return <AffacturageScreen initialScg={null} serviceDisabled />
   }
 
   const { scg } = await loadOwnProfile(session.supabase, session.user)

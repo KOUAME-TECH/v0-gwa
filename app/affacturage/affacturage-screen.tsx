@@ -11,7 +11,6 @@ import { Label } from "@/components/ui/label"
 import { Banknote, TrendingUp, Clock, CheckCircle2, XCircle, AlertCircle } from "lucide-react"
 import { formatDistanceToNow } from "date-fns"
 import { fr } from "date-fns/locale"
-import { isFactoringEligible } from "@/lib/factoring/eligibility"
 import { parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
 
 interface FactoringRequest {
@@ -38,9 +37,12 @@ const STATUS_META: Record<string, { label: string; className: string; icon: type
 
 export default function AffacturageScreen({
   initialScg = null,
+  serviceDisabled = false,
 }: {
   /** Score déjà lu côté serveur via profile_self() — la carte d'éligibilité s'affiche sans attendre /api/factoring. */
   initialScg?: OwnScgScore | null
+  /** Drapeau `factoring` éteint (lu côté serveur) : écran « service indisponible ». */
+  serviceDisabled?: boolean
 }) {
   const router = useRouter()
   const [requestsLoading, setRequestsLoading] = useState(true)
@@ -55,12 +57,12 @@ export default function AffacturageScreen({
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-
-  const eligible = isFactoringEligible(profile)
+  const [disabled, setDisabled] = useState(serviceDisabled)
 
   useEffect(() => {
+    if (serviceDisabled) return
     void load()
-  }, [])
+  }, [serviceDisabled])
 
   async function load() {
     setLoadError(null)
@@ -88,6 +90,10 @@ export default function AffacturageScreen({
         }
       }
       const reqRes = await fetch("/api/factoring", { cache: "no-store" })
+      if (reqRes.status === 503) {
+        setDisabled(true)
+        return
+      }
       if (reqRes.ok) {
         const data = await reqRes.json().catch(() => ({}))
         setRequests(Array.isArray(data.requests) ? data.requests : [])
@@ -119,6 +125,10 @@ export default function AffacturageScreen({
     })
     const data = await res.json().catch(() => ({}))
     setSubmitting(false)
+    if (res.status === 503) {
+      setDisabled(true)
+      return
+    }
     if (!res.ok) {
       setError(data.error || "Échec de la demande")
       return
@@ -126,6 +136,26 @@ export default function AffacturageScreen({
     setSuccess("Demande envoyée. Un administrateur GWA l'examinera.")
     setAmount("")
     setRequests((prev) => [data.request, ...prev])
+  }
+
+  if (disabled) {
+    return (
+      <div className="min-h-screen bg-background">
+        <main className="container mx-auto px-4 py-8 max-w-3xl">
+          <h1 className="text-3xl font-bold mb-6 flex items-center gap-2">
+            <Banknote className="h-7 w-7 text-[#2F7D32]" />
+            Affacturage
+          </h1>
+          <Card role="status" data-testid="affacturage-indisponible" className="p-8 text-center">
+            <AlertCircle className="h-10 w-10 mx-auto text-muted-foreground mb-3" />
+            <p className="text-lg font-semibold">Service indisponible</p>
+            <p className="mt-2 text-sm text-muted-foreground">
+              L&apos;affacturage n&apos;est pas ouvert pour le moment. Aucune demande ne peut être envoyée.
+            </p>
+          </Card>
+        </main>
+      </div>
+    )
   }
 
   return (
@@ -137,7 +167,7 @@ export default function AffacturageScreen({
             Affacturage
           </h1>
           <p className="text-muted-foreground">
-            Obtenez une avance de trésorerie sur vos ventes, adossée à votre Score de Confiance GWA (SCG).
+            Obtenez une avance de trésorerie sur vos ventes. Chaque demande est étudiée par l&apos;équipe GWA.
           </p>
         </div>
 
@@ -156,13 +186,13 @@ export default function AffacturageScreen({
           </div>
         ) : null}
 
-        {/* Éligibilité SCG (masquée si le score n'a pas pu être lu : jamais de « Non éligible » trompeur) */}
+        {/* Score SCG : information pour la revue humaine, jamais un refus automatique */}
         {profile ? (
         <Card className="mb-6">
           <CardHeader className="pb-3">
             <CardTitle className="text-lg flex items-center gap-2">
               <TrendingUp className="h-5 w-5 text-[#2F7D32]" />
-              Votre éligibilité
+              Votre score
             </CardTitle>
           </CardHeader>
           <CardContent>
@@ -171,58 +201,45 @@ export default function AffacturageScreen({
                 <p className="text-sm text-muted-foreground">Score SCG</p>
                 <p className="text-2xl font-bold">{formatScg(profile?.scg_score)}</p>
               </div>
-              {eligible ? (
-                <Badge className="bg-green-100 text-green-700">Éligible</Badge>
-              ) : (
-                <Badge className="bg-red-100 text-red-700">Non éligible</Badge>
-              )}
             </div>
-            {!eligible && (
-              <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-start gap-2 text-sm">
-                <AlertCircle className="h-4 w-4 text-blue-600 mt-0.5 shrink-0" />
-                <p className="text-blue-700">
-                  Un score SCG d'au moins 500 (profil bancable) est requis. Réalisez plus de
-                  transactions et améliorez vos indicateurs pour devenir éligible.
-                </p>
-              </div>
-            )}
+            <p className="mt-4 text-sm text-muted-foreground">
+              Le score aide l&apos;équipe GWA à étudier votre demande. Il ne déclenche aucun refus automatique.
+            </p>
           </CardContent>
         </Card>
         ) : null}
 
-        {/* Formulaire de demande */}
-        {eligible && (
-          <Card className="mb-8">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-lg">Nouvelle demande</CardTitle>
-              <CardDescription>Le montant sera étudié manuellement par GWA (bêta).</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {error && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">{error}</div>
-              )}
-              {success && (
-                <div className="p-3 bg-green-50 border border-green-200 rounded-lg text-green-700 text-sm">
-                  {success}
-                </div>
-              )}
-              <div className="space-y-2">
-                <Label>Montant souhaité (FCFA)</Label>
-                <Input
-                  type="number"
-                  inputMode="numeric"
-                  placeholder="500000"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  min={1}
-                />
+        {/* Formulaire de demande (revue humaine, sans seuil de score) */}
+        <Card className="mb-8">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-lg">Nouvelle demande</CardTitle>
+            <CardDescription>Le montant sera étudié manuellement par GWA (bêta).</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {error && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">{error}</div>
+            )}
+            {success && (
+              <div className="p-3 bg-green-50 border border-green-200 rounded-lg text-green-700 text-sm">
+                {success}
               </div>
-              <Button onClick={handleSubmit} disabled={submitting}>
-                {submitting ? "Envoi..." : "Envoyer la demande"}
-              </Button>
-            </CardContent>
-          </Card>
-        )}
+            )}
+            <div className="space-y-2">
+              <Label>Montant souhaité (FCFA)</Label>
+              <Input
+                type="number"
+                inputMode="numeric"
+                placeholder="500000"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                min={1}
+              />
+            </div>
+            <Button onClick={handleSubmit} disabled={submitting}>
+              {submitting ? "Envoi..." : "Envoyer la demande"}
+            </Button>
+          </CardContent>
+        </Card>
 
         {/* Liste des demandes */}
         <h2 className="text-xl font-bold mb-4">Mes demandes</h2>
