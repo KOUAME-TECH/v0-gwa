@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { DIMENSION_META } from "@/lib/scg/engine"
 import { dimensionsFromRow, SCG_5C_COLUMNS } from "@/lib/scg/row"
@@ -17,10 +18,7 @@ export async function GET() {
 
     const gate = await requireAdminSection("scg")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const admin = gate.admin
