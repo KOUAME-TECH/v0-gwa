@@ -80,3 +80,12 @@ export function shouldShowDesktopNav(pathname: string | null | undefined): boole
   if (!pathname) return false
   return isShellPath(pathname)
 }
+
+/**
+ * Sur Vercel, la régénération ISR de l'accueil (`revalidate`) rend la route « / » sous le chemin
+ * « /index » : usePathname() vaut alors « /index » dans le HTML serveur et « / » dans le navigateur
+ * (React #418, navigation absente du HTML). On ramène « /index » à « / » pour que les deux rendus concordent.
+ */
+export function normalizeShellPathname<T extends string | null | undefined>(pathname: T): T | "/" {
+  return pathname === "/index" ? "/" : pathname
+}
