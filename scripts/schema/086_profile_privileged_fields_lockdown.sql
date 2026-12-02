@@ -1,12 +1,21 @@
 -- 086 — Champs privilégiés de profiles : jamais posés ni modifiés par le membre lui-même.
 -- NON APPLIQUÉE. Ordre : 083 → 084 → 085 → 086, puis déploiement du code #71.
 --
--- Règle : si la requête vient d'une session membre (rôle JWT anon / authenticated) :
+-- Règle : si la requête vient d'une session membre (current_user anon / authenticated, OU rôle JWT anon / authenticated) :
 --   - INSERT : les champs privilégiés prennent leur valeur par défaut (ferme le chemin
 --     « supprimer son profil puis le recréer avec is_verified = true, subscription_tier = 'pro'… ») ;
 --   - UPDATE : les champs privilégiés gardent leur ancienne valeur.
 -- Le service role (routes serveur, admin) et les contextes internes sans JWT
 -- (trigger d'inscription handle_new_user exécuté par Supabase Auth, cron, migrations) ne sont pas bridés.
+--
+-- Durcissement (condition QA n°5, 02/12/2026) : les fonctions de protection sont SECURITY INVOKER.
+-- current_user y est le rôle SQL réellement en vigueur (PostgREST fait SET LOCAL ROLE anon|authenticated|service_role).
+-- Un membre ne peut pas se faire passer pour service_role en posant lui-même
+-- set_config('request.jwt.claims' | 'request.jwt.claim.role', 'service_role') : current_user reste « authenticated »
+-- et la ligne est protégée. Avec SECURITY DEFINER, current_user vaudrait le propriétaire (postgres) : le contrôle serait inopérant.
+-- Les GUC JWT restent testés en complément (écriture faite par une fonction SECURITY DEFINER appelée par un membre : current_user = propriétaire,
+-- le rôle JWT reste anon/authenticated → protégé).
+-- EXECUTE est retiré à PUBLIC/anon/authenticated : PostgreSQL ne le vérifie qu'à la création du trigger, pas à son déclenchement.
 --
 -- Inventaire des champs privilégiés (voir aussi lib/profile/privileged.ts) :
 --   rôle        : user_type, sub_type, coop_id
@@ -24,31 +33,19 @@
 
 BEGIN;
 
-CREATE OR REPLACE FUNCTION public.profile_request_is_member()
-RETURNS boolean
-LANGUAGE sql
-STABLE
-SET search_path = public, pg_temp
-AS $fn$
-  -- Vrai seulement pour une requête PostgREST faite avec une session membre ou anonyme.
-  -- Sans JWT (Supabase Auth / handle_new_user, cron, migrations) → false, jamais NULL.
-  SELECT coalesce(
-    coalesce(
-      nullif(current_setting('request.jwt.claim.role', true), ''),
-      nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
-    ) IN ('anon', 'authenticated'),
-    false
-  )
-$fn$;
-
 CREATE OR REPLACE FUNCTION public.protect_profile_privileged_fields()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $fn$
+DECLARE
+  v_claims text := nullif(current_setting('request.jwt.claims', true), '');
+  v_jwt    text := coalesce(nullif(current_setting('request.jwt.claim.role', true), ''),
+                            CASE WHEN v_claims IS NOT NULL THEN v_claims::jsonb ->> 'role' END);
+  v_member boolean := (current_user IN ('anon', 'authenticated')) OR coalesce(v_jwt IN ('anon', 'authenticated'), false);
 BEGIN
-  IF NOT public.profile_request_is_member() THEN
+  IF NOT v_member THEN
     RETURN NEW;
   END IF;
 
@@ -113,7 +110,6 @@ END;
 $fn$;
 
 REVOKE ALL ON FUNCTION public.protect_profile_privileged_fields() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.profile_request_is_member() FROM PUBLIC, anon, authenticated;
 
 -- Un seul trigger, INSERT et UPDATE (remplace les deux anciens). Nom en « trg_0_ » pour
 -- s'exécuter AVANT trg_profile_completion (ordre alphabétique) : le % de complétion
@@ -132,11 +128,15 @@ REVOKE TRUNCATE, REFERENCES, TRIGGER ON public.profiles FROM anon, authenticated
 CREATE OR REPLACE FUNCTION public.protect_verification_request_insert()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $fn$
+DECLARE
+  v_claims text := nullif(current_setting('request.jwt.claims', true), '');
+  v_jwt    text := coalesce(nullif(current_setting('request.jwt.claim.role', true), ''),
+                            CASE WHEN v_claims IS NOT NULL THEN v_claims::jsonb ->> 'role' END);
 BEGIN
-  IF public.profile_request_is_member() THEN
+  IF (current_user IN ('anon', 'authenticated')) OR coalesce(v_jwt IN ('anon', 'authenticated'), false) THEN
     NEW.status      := 'pending';
     NEW.reviewed_by := NULL;
     NEW.reviewed_at := NULL;

@@ -33,8 +33,11 @@ describe("086 — migration", () => {
     expect(SQL).toMatch(/CREATE TRIGGER trg_0_protect_profile_privileged\s+BEFORE INSERT OR UPDATE ON public\.profiles/)
     expect(SQL).toMatch(/DROP TRIGGER IF EXISTS trg_protect_profile_privileged ON public\.profiles/)
     expect(SQL).toMatch(/DROP TRIGGER IF EXISTS trg_protect_profile_scg_insert ON public\.profiles/)
-    expect((SQL.match(/SET search_path = public, pg_temp/g) ?? []).length).toBeGreaterThanOrEqual(3)
-    expect(SQL).toMatch(/IN \('anon', 'authenticated'\),\s*false\s*\)/)
+    expect((SQL.match(/SET search_path = public, pg_temp/g) ?? []).length).toBeGreaterThanOrEqual(2)
+    // condition QA n°5 : current_user vérifié, fonctions SECURITY INVOKER, JWT jamais NULL
+    expect(SQL).toMatch(/current_user IN \('anon', 'authenticated'\)/)
+    expect(SQL).toMatch(/coalesce\(v_jwt IN \('anon', 'authenticated'\), false\)/)
+    expect(SQL).not.toMatch(/SECURITY DEFINER\s*\n\s*SET search_path = public, pg_temp/)
     expect(SQL).toMatch(/REVOKE ALL ON FUNCTION public\.protect_profile_privileged_fields\(\) FROM PUBLIC, anon, authenticated/)
     expect(SQL).toMatch(/REVOKE TRUNCATE, REFERENCES, TRIGGER ON public\.profiles FROM anon, authenticated, PUBLIC/)
     expect(SQL).toMatch(/BEFORE INSERT ON public\.verification_requests/)
