@@ -478,3 +478,29 @@
     background-attachment: fixed;
   }
 }
+
+/*
+ * Charte Harmattan Signal — tokens ADDITIFS (opt-in, rien ne change par défaut).
+ * Polices chargées par next/font dans app/layout.tsx (--font-fraunces, --font-dm-sans).
+ * Utilitaires générés : font-harmattan-display, font-harmattan-sans,
+ * bg-gwa-ivory, text-gwa-brick, text-gwa-savanna, etc.
+ */
+@theme inline {
+  --font-harmattan-display: var(--font-fraunces), "Fraunces", Georgia, "Times New Roman", serif;
+  --font-harmattan-sans: var(--font-dm-sans), "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-gwa-ivory: #FAF8F4;
+  --color-gwa-brick: #B84A1E;
+  --color-gwa-savanna: #C8921A;
+}
+
+/* Bascule visuelle complète, seulement si un conteneur porte data-typo="harmattan". */
+[data-typo="harmattan"],
+[data-typo="harmattan"] .font-sans {
+  font-family: var(--font-dm-sans), "DM Sans", ui-sans-serif, system-ui, sans-serif;
+}
+[data-typo="harmattan"] .font-display,
+[data-typo="harmattan"] h1,
+[data-typo="harmattan"] h2 {
+  font-family: var(--font-fraunces), "Fraunces", Georgia, "Times New Roman", serif;
+  letter-spacing: -0.01em;
+}
