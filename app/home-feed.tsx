@@ -8,19 +8,8 @@ import Image from "next/image"
 import { createClient } from "@/lib/supabase/client"
 import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { 
   Heart, MessageCircle, Share2, UserPlus, Search, Bell,
   ShoppingBag, BadgeCheck, MapPin, Bookmark, MoreHorizontal,
@@ -60,6 +49,25 @@ import { saveFeedCache, loadFeedCache, feedCacheAgeLabel } from "@/lib/offline/f
 import { prefetchProduct } from "@/lib/products/prefetch"
 import { useI18n } from "@/components/i18n/i18n-provider"
 import { LanguageSwitcher } from "@/components/i18n/language-switcher"
+import { OptimizedAvatar } from "@/components/feed/optimized-avatar"
+
+// Feuilles et dialogues : chargés après l'hydratation (hors du JS critique de l'accueil).
+const lazyUi = <K extends string>(loader: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
+  dynamic(() => loader().then((m) => m[name]), { ssr: false, loading: () => null })
+const loadSheet = () => import("@/components/ui/sheet")
+const loadAlert = () => import("@/components/ui/alert-dialog")
+const Sheet = lazyUi(loadSheet, "Sheet")
+const SheetContent = lazyUi(loadSheet, "SheetContent")
+const SheetHeader = lazyUi(loadSheet, "SheetHeader")
+const SheetTitle = lazyUi(loadSheet, "SheetTitle")
+const AlertDialog = lazyUi(loadAlert, "AlertDialog")
+const AlertDialogAction = lazyUi(loadAlert, "AlertDialogAction")
+const AlertDialogCancel = lazyUi(loadAlert, "AlertDialogCancel")
+const AlertDialogContent = lazyUi(loadAlert, "AlertDialogContent")
+const AlertDialogDescription = lazyUi(loadAlert, "AlertDialogDescription")
+const AlertDialogFooter = lazyUi(loadAlert, "AlertDialogFooter")
+const AlertDialogHeader = lazyUi(loadAlert, "AlertDialogHeader")
+const AlertDialogTitle = lazyUi(loadAlert, "AlertDialogTitle")
 
 const CommentComposer = dynamic(
   () => import("@/components/comments/comment-composer").then((m) => m.CommentComposer),
@@ -144,7 +152,7 @@ type FeedItem =
 
 const categories = FEED_FILTER_CHIPS.map((c) => ({ id: c.id, name: c.name }))
 
-export default function HomeFeed() {
+export default function HomeFeed({ serverFirstCard = null }: { serverFirstCard?: React.ReactNode }) {
   const { t } = useI18n()
   const router = useRouter()
   const [feed, setFeed] = useState<FeedItem[]>([])
@@ -1067,8 +1075,9 @@ export default function HomeFeed() {
             {refreshing ? "Actualisation…" : pullY > 56 ? "Relâchez pour actualiser" : "Tirez pour actualiser"}
           </div>
         )}
+        {isLoading && serverFirstCard ? <div key="ssr-first-card">{serverFirstCard}</div> : null}
         {isLoading ? (
-          Array.from({ length: 3 }).map((_, i) => (
+          Array.from({ length: serverFirstCard ? 2 : 3 }).map((_, i) => (
             <div key={i} className="bg-white p-4 rounded-2xl shadow-sm">
               <div className="flex items-center gap-3 mb-4">
                 <Skeleton className="h-11 w-11 rounded-full" />
@@ -1504,15 +1513,12 @@ const FeedCard = memo(function FeedCard({
           href={isProduct ? `/profil/${(data as Product).seller_id}` : `/profil/${(data as Post).author_id}`} 
           className="flex items-center gap-2.5 min-w-0"
         >
-          <Avatar className="h-10 w-10 ring-2 ring-[#FFF6E5]">
-            <AvatarImage src={profile?.avatar_url || ""} alt={profile?.full_name || ""} />
-            <AvatarFallback className={cn(
-              "text-white text-sm",
-              isProduct ? "bg-[#2F7D32]" : "bg-[#F39A1F]"
-            )}>
-              {profile?.full_name?.[0] || "?"}
-            </AvatarFallback>
-          </Avatar>
+          <OptimizedAvatar
+            src={profile?.avatar_url}
+            name={profile?.full_name || "?"}
+            size={40}
+            className={cn("ring-2 ring-[#FFF6E5]", !isProduct && "!bg-[#F39A1F]")}
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="font-semibold text-[#111827] text-sm truncate">
