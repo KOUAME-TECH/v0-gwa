@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { PricingPlanInput, PricingTarget } from "@/lib/pricing/quote"
 import { MarginSimulatorTables } from "@/components/admin/margin-simulator-tables"
+import { GridV2Simulator } from "@/components/admin/grid-v2-simulator"
 import type { PlatformPricing } from "@/lib/pricing/margin-simulator"
 
 type Plan = PricingPlanInput & {
@@ -18,6 +19,15 @@ type Settings = {
   aggregator_rate: number
   aggregator_fixed: number
   margin_alert_fcfa: number
+}
+
+type ParamAuditRow = {
+  id: number
+  table_name: string
+  row_key: string
+  action: string
+  changed_at: string
+  actor_id: string | null
 }
 
 type AuditRow = {
@@ -162,6 +172,7 @@ export default function AdminPricingPage() {
   const [plans, setPlans] = useState<Plan[]>([])
   const [settings, setSettings] = useState<Settings>(EMPTY_SETTINGS)
   const [audit, setAudit] = useState<AuditRow[]>([])
+  const [paramAudit, setParamAudit] = useState<ParamAuditRow[]>([])
   const [platform, setPlatform] = useState<PlatformPricing>(EMPTY_PLATFORM)
   const [loaded, setLoaded] = useState(false)
   const [basket, setBasket] = useState(100_000)
@@ -178,6 +189,7 @@ export default function AdminPricingPage() {
     setPlans(data.plans || [])
     if (data.settings) setSettings(data.settings)
     setAudit(data.audit || [])
+    setParamAudit(data.param_audit || [])
     if (data.platform) setPlatform(data.platform)
     setLoaded(true)
   }, [])
@@ -265,6 +277,39 @@ export default function AdminPricingPage() {
           platform={platform}
           basket={basket}
         /> : <p className="text-sm text-[#6B7280]">Chargement des valeurs de la base…</p>}
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold">Grille tarifaire v2 (par pays)</h2>
+        {loaded ? (
+          <GridV2Simulator
+            plans={plans}
+            aggregator={{
+              rate: Number(settings.aggregator_rate),
+              fixed: Number(settings.aggregator_fixed),
+              alertBelow: Number(settings.margin_alert_fcfa),
+            }}
+            platform={platform}
+          />
+        ) : null}
+      </section>
+
+      <section className="space-y-2">
+        <h2 className="text-lg font-semibold">Journal des paramètres (089)</h2>
+        <ul className="space-y-2 text-sm">
+          {paramAudit.map((row) => (
+            <li key={row.id} className="rounded-xl border bg-white px-3 py-2">
+              <span className="font-medium">
+                {row.action} {row.table_name} · {row.row_key}
+              </span>
+              <span className="ml-2 text-[#6B7280]">
+                {new Date(row.changed_at).toLocaleString("fr-FR", { timeZone: "Africa/Abidjan" })}
+                {row.actor_id ? "" : " · SQL direct"}
+              </span>
+            </li>
+          ))}
+          {paramAudit.length === 0 ? <li className="text-[#6B7280]">Aucune modification journalisée.</li> : null}
+        </ul>
       </section>
 
       <section className="space-y-2">
