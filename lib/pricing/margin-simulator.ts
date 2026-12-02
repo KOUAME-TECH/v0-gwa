@@ -5,7 +5,13 @@
  * `gwa_quote_pricing` (via `quotePricing`) + agrégateur appliqué au TOTAL PAYÉ.
  */
 import {
+  effectiveSurplusRate,
+  gridContext,
+  type GridParams,
+} from "@/lib/pricing/grid"
+import {
   derivedSurplusRate,
+  planCodeOf,
   normalizeSurplusMode,
   simulateMargin,
   type FranchiseSurplusMode,
@@ -21,8 +27,14 @@ export type PlatformPricing = {
   buyerServiceFeeFixed: number | null
   /** franchise_surplus_rate : surplus des coopératives, mode "legacy" seulement. */
   franchiseSurplusRate: number
-  /** franchise_surplus_mode : "legacy" (défaut) ou "commission_minus_1pt". */
+  /** franchise_surplus_mode : "legacy" (défaut), "commission_minus_1pt" ou "grid". */
   surplusMode: FranchiseSurplusMode
+  /** Paramètres par pays de la 089 (mode "grid") ; absents = mode grid inopérant (repli legacy). */
+  grid?: GridParams | null
+  /** Pays de simulation (code ISO ou valeur libre) ; absent = pays par défaut de la grille. */
+  country?: string | null
+  /** Version simulée (ex. 2 = v2 encore en brouillon) ; absente = version en vigueur maintenant. */
+  gridVersion?: number | null
 }
 
 /** Même lecture que le SQL : nombre jsonb, ou chaîne décimale positive. Sinon null. */
@@ -50,7 +62,15 @@ export function quoteOptionsFrom(platform: PlatformPricing): QuoteOptions {
     franchiseSurplusRate: platform.franchiseSurplusRate,
     franchiseSurplusMode: platform.surplusMode,
     buyerServiceFeeFixed: platform.buyerServiceFeeFixed,
+    grid: platform.grid ?? null,
+    country: platform.country ?? null,
   }
+}
+
+/** Palier de la grille v2 applicable à l'offre, seulement si le mode est "grid". */
+function activeGrid(plan: PricingPlanInput, platform: PlatformPricing) {
+  if (platform.surplusMode !== "grid") return null
+  return gridContext(platform.grid, planCodeOf(plan), platform.country, { version: platform.gridVersion ?? null })
 }
 
 export function withMode(platform: PlatformPricing, surplusMode: FranchiseSurplusMode): PlatformPricing {
@@ -59,6 +79,8 @@ export function withMode(platform: PlatformPricing, surplusMode: FranchiseSurplu
 
 /** Taux de surplus appliqué à une offre selon le mode (0 si pas de franchise). */
 export function surplusRateFor(plan: PricingPlanInput, platform: PlatformPricing): number {
+  const g = activeGrid(plan, platform)
+  if (g) return g.tier.franchise_threshold == null ? 0 : effectiveSurplusRate(g.tier, g.country)
   const franchise = (Number(plan.franchise_threshold) || 0) > 0 && (Number(plan.franchise_cap) || 0) > 0
   if (!franchise) return 0
   if (platform.surplusMode === "commission_minus_1pt") return derivedSurplusRate(plan.commission_rate)
@@ -86,11 +108,15 @@ export function lossPoint(
 ): number | null {
   const a = aggregator.rate
   const f = aggregator.fixed
-  const fixedFee = platform.buyerServiceFeeFixed ?? (Number(plan.buyer_service_fee_fixed) || 0)
-  const rb = Number(plan.buyer_service_fee_rate) || 0
-  const c = Number(plan.commission_rate) || 0
-  const thr = Number(plan.franchise_threshold) || 0
-  const cap = Number(plan.franchise_cap) || 0
+  const g = activeGrid(plan, platform)
+  const fixedFee = g
+    ? g.country.buyer_service_fee_fixed
+    : platform.buyerServiceFeeFixed ?? (Number(plan.buyer_service_fee_fixed) || 0)
+  const rb = g ? g.country.buyer_service_fee_rate : Number(plan.buyer_service_fee_rate) || 0
+  const c = g ? g.tier.base_rate : Number(plan.commission_rate) || 0
+  const thr = g ? g.tier.franchise_threshold ?? 0 : Number(plan.franchise_threshold) || 0
+  // Grille v2 : pas de plafond, la commission reste continue au seuil (round(T × taux)).
+  const cap = g ? c * thr : Number(plan.franchise_cap) || 0
   const franchise = thr > 0 && cap > 0
   const s = surplusRateFor(plan, platform)
   const common = fixedFee - a * fixedFee - f
@@ -137,6 +163,23 @@ export function compareActivation(
 ): ScenarioComparison {
   const current = marginAt(plan, price, aggregator, platform)
   const activated = marginAt(plan, price, aggregator, withMode(platform, "commission_minus_1pt"))
+  return {
+    current,
+    activated,
+    commissionDelta: activated.seller_commission - current.seller_commission,
+    marginDelta: activated.gwa_net_margin - current.gwa_net_margin,
+  }
+}
+
+/** Avant / après activation de la grille v2 : mode actuel de la plateforme contre "grid". */
+export function compareGrid(
+  plan: PricingPlanInput,
+  price: number,
+  aggregator: AggregatorSettings,
+  platform: PlatformPricing,
+): ScenarioComparison {
+  const current = marginAt(plan, price, aggregator, platform)
+  const activated = marginAt(plan, price, aggregator, withMode(platform, "grid"))
   return {
     current,
     activated,
