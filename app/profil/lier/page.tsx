@@ -43,11 +43,21 @@ export default function LierComptePage() {
         router.replace("/auth/login?redirect=/profil/lier")
         return
       }
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("email, linked_email, phone, phone_verified, is_verified")
-        .eq("id", user.id)
-        .maybeSingle()
+      // 087 : colonnes PII non lisibles en direct → profile_self() (SECURITY DEFINER, WHERE id = auth.uid())
+      const { data: selfRows } = await supabase.rpc("profile_self")
+      const self = (Array.isArray(selfRows) ? selfRows[0] : selfRows) as
+        | { email?: string | null; linked_email?: string | null; phone?: string | null; phone_verified?: boolean | null; is_verified?: boolean | null }
+        | null
+        | undefined
+      const profile = self
+        ? {
+            email: self.email,
+            linked_email: self.linked_email,
+            phone: self.phone,
+            phone_verified: self.phone_verified,
+            is_verified: self.is_verified,
+          }
+        : null
       const { data: kyc } = await supabase
         .from("verification_requests")
         .select("status")
