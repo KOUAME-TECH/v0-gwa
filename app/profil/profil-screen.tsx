@@ -12,7 +12,6 @@ import { useFeatureFlag } from "@/hooks/use-feature-flag"
 import { WALLET_FLAG } from "@/lib/feature-flags/core"
 import { SCG_EXPLANATION, SCG_TIPS, scgLevel } from "@/lib/scg/explain"
 import { clampScg, formatScg, scgRatio, SCG_MAX } from "@/lib/scg/scale"
-import { dimensionsFromRow, SCG_5C_COLUMNS } from "@/lib/scg/row"
 import { ScgDimensions } from "@/components/scg/scg-display"
 import type { SCGDimensions } from "@/lib/scg/engine"
 import {
@@ -92,6 +91,9 @@ export default function ProfilScreen({
   const [adminRoleLabel, setAdminRoleLabel] = useState<string | null>(null)
   const [scgScore, setScgScore] = useState<number | null>(null)
   const [scgDims, setScgDims] = useState<SCGDimensions | null>(null)
+  const [scgError, setScgError] = useState(false)
+  const [scgReload, setScgReload] = useState(0)
+  const [statsError, setStatsError] = useState(false)
   const [recentOrders, setRecentOrders] = useState<RecentOrder[]>([])
   const walletEnabled = useFeatureFlag(WALLET_FLAG)
 
@@ -102,7 +104,7 @@ export default function ProfilScreen({
 
     const loadStats = async () => {
       try {
-        const [productsRes, ordersRes, favoritesRes, adminRes, notifRes, msgRes, scgRes, recentRes] =
+        const [productsRes, ordersRes, favoritesRes, adminRes, notifRes, msgRes, recentRes] =
           await Promise.all([
             supabase
               .from("products")
@@ -133,13 +135,6 @@ export default function ProfilScreen({
               .eq("is_read", false)
               .neq("sender_id", userId),
             supabase
-              .from("scg_scores")
-              .select(`score_total, ${SCG_5C_COLUMNS}`)
-              .eq("user_id", userId)
-              .order("created_at", { ascending: false })
-              .limit(1)
-              .maybeSingle(),
-            supabase
               .from("orders")
               .select("id, order_number, total_amount, status, created_at")
               .or(`buyer_id.eq.${userId},seller_id.eq.${userId}`)
@@ -155,8 +150,13 @@ export default function ProfilScreen({
             ? String(adminRes.data.role).replace(/_/g, " ")
             : null,
         )
-        setScgScore(typeof scgRes.data?.score_total === "number" ? scgRes.data.score_total : null)
-        setScgDims(dimensionsFromRow(scgRes.data))
+        const failed = [productsRes, ordersRes, favoritesRes, adminRes, notifRes, msgRes, recentRes].filter(
+          (r) => r.error,
+        )
+        if (failed.length > 0) {
+          console.error("[profil] lecture des compteurs en échec :", failed.map((r) => r.error?.message))
+        }
+        setStatsError(failed.length > 0)
         setRecentOrders((recentRes.data || []) as RecentOrder[])
         setUnreadNotifs(notifRes.count || 0)
         setUnreadMsgs(msgRes.count || 0)
@@ -165,16 +165,40 @@ export default function ProfilScreen({
           orders: ordersRes.count || 0,
           favorites: favoritesRes.count || 0,
         })
-      } catch {
-        // Le nom vient du serveur. Un compteur en échec ne déconnecte pas.
+      } catch (err) {
+        // Le nom vient du serveur. Un compteur en échec ne déconnecte pas, mais l'erreur est visible.
+        console.error("[profil] chargement des compteurs", err)
+        if (mounted) setStatsError(true)
+      }
+    }
+
+    // Score : route serveur avec contrôle de session (087 : profiles.scg_* n'est plus lisible en session).
+    const loadScore = async () => {
+      try {
+        const res = await fetch("/api/scg/me", { cache: "no-store" })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const body = (await res.json()) as {
+          score?: { score_total?: number | null; calculated_at?: string | null; dimensions?: SCGDimensions | null }
+        }
+        if (!mounted) return
+        const score = body.score
+        // Jamais calculé : pas de date de calcul → « Pas encore calculé ».
+        const calculated = !!score?.calculated_at && typeof score.score_total === "number"
+        setScgScore(calculated ? (score!.score_total as number) : null)
+        setScgDims(calculated ? (score!.dimensions ?? null) : null)
+        setScgError(false)
+      } catch (err) {
+        console.error("[profil] lecture du score", err)
+        if (mounted) setScgError(true)
       }
     }
 
     void loadStats()
+    void loadScore()
     return () => {
       mounted = false
     }
-  }, [profile.id])
+  }, [profile.id, scgReload])
 
   const handleLogout = async () => {
     if (isLoggingOut) return
@@ -449,6 +473,15 @@ export default function ProfilScreen({
               </button>
             </div>
           ) : null}
+
+          {statsError ? (
+            <div role="alert" data-testid="stats-error" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-900">
+              <p>Certains compteurs n&apos;ont pas pu être chargés.</p>
+              <button type="button" onClick={() => setScgReload((n) => n + 1)} className="mt-1 font-medium underline">
+                Réessayer
+              </button>
+            </div>
+          ) : null}
         </header>
 
         <Tabs defaultValue="infos" className="px-5 pt-4">
@@ -474,6 +507,13 @@ export default function ProfilScreen({
                 {level ? (
                   <span className="text-sm font-semibold text-[#2F7D32]">
                     {formatScg(scgScore)} · {level.label}
+                  </span>
+                ) : scgError ? (
+                  <span className="text-xs text-red-600" role="alert" data-testid="scg-error">
+                    Score indisponible.{" "}
+                    <button type="button" className="underline" onClick={() => setScgReload((n) => n + 1)}>
+                      Réessayer
+                    </button>
                   </span>
                 ) : (
                   <span className="text-xs text-neutral-500">Pas encore calculé</span>

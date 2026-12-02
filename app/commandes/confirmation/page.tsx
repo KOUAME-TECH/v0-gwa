@@ -35,7 +35,6 @@ interface Order {
   }[]
   profiles: {
     full_name: string
-    phone: string
   }
 }
 
@@ -47,6 +46,7 @@ function ConfirmationContent() {
   
   const [order, setOrder] = useState<Order | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [verifyingPayment, setVerifyingPayment] = useState(false)
   const [deliveryMap, setDeliveryMap] = useState<{
     lat: number
@@ -144,7 +144,7 @@ function ConfirmationContent() {
   }, [orderId, order?.payment_method, order?.payment_status, paymentUnavailable])
 
   async function loadOrder(id: string) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('orders')
       .select(`
         *,
@@ -157,13 +157,16 @@ function ConfirmationContent() {
           )
         ),
         profiles:buyer_id (
-          full_name,
-          phone
+          full_name
         )
       `)
       .eq('id', id)
       .single()
 
+    if (error) {
+      console.error("[commandes/confirmation] lecture de la commande", error.message)
+      setLoadError("Le détail de votre commande n'a pas pu être chargé. Vérifiez-la dans « Mes commandes ».")
+    }
     if (data) {
       setOrder(data)
     }
@@ -199,6 +202,11 @@ function ConfirmationContent() {
               <CheckCircle2 className="h-10 w-10 text-primary" />
             </div>
             <h1 className="text-3xl font-bold mb-2">Commande Confirmée !</h1>
+            {loadError ? (
+              <p role="alert" data-testid="confirmation-error" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                {loadError}
+              </p>
+            ) : null}
             <p className="text-muted-foreground mb-8">
               Merci pour votre commande. Vous recevrez un SMS de confirmation sous peu.
             </p>

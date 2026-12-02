@@ -59,29 +59,25 @@ export default function AdminVerificationsPage() {
   const [selectedRequest, setSelectedRequest] = useState<VerificationRequest | null>(null)
   const [processing, setProcessing] = useState(false)
   const [rejectionReason, setRejectionReason] = useState("")
+  const [loadError, setLoadError] = useState<string | null>(null)
   
   const supabase = createClient()
 
   const loadRequests = useCallback(async () => {
     setLoading(true)
     try {
-      const { data, error } = await supabase
-        .from('verification_requests')
-        .select(`
-          *,
-          profiles:user_id (full_name, email, user_type, avatar_url, city, country),
-          cooperatives:cooperative_id (name, registration_number)
-        `)
-        .order('created_at', { ascending: false })
-
-      if (error) throw error
-      if (data) setRequests(data as VerificationRequest[])
+      const res = await fetch("/api/admin/verifications", { cache: "no-store" })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const body = await res.json()
+      setLoadError(null)
+      setRequests((body.requests ?? []) as VerificationRequest[])
     } catch (error) {
       console.error("[admin/verifications]", error)
+      setLoadError("Impossible de charger les demandes de vérification.")
     } finally {
       setLoading(false)
     }
-  }, [supabase])
+  }, [])
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => void loadRequests(), 0)
@@ -248,6 +244,15 @@ export default function AdminVerificationsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {loadError ? (
+        <div role="alert" data-testid="verifications-error" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+          <p>{loadError}</p>
+          <button type="button" className="mt-1 font-medium underline" onClick={() => void loadRequests()}>
+            Réessayer
+          </button>
+        </div>
+      ) : null}
 
       {/* Search */}
       <div className="relative">

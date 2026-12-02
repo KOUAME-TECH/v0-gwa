@@ -197,6 +197,8 @@ export const RATE_LIMITS = {
     windowMs: 60 * 1000,
     blockDurationMs: 5 * 60 * 1000,
   },
+  /** Recalcul du SCG (POST /api/scg/calculate) : 5 / heure / membre (admins exemptés). */
+  SCG_CALCULATE: { maxRequests: 5, windowMs: 60 * 60 * 1000 },
   /** Yelly assistant — anti-abus coût LLM */
   YELLY_CHAT: {
     maxRequests: 20,

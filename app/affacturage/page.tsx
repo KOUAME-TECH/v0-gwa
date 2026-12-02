@@ -44,6 +44,7 @@ export default function AffacturagePage() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const eligible = isFactoringEligible(profile)
 
@@ -52,22 +53,40 @@ export default function AffacturagePage() {
   }, [])
 
   async function load() {
-    const meRes = await fetch("/api/auth/me")
-    if (meRes.status === 401) {
-      router.replace("/auth/login?redirect=/affacturage")
-      return
-    }
-    const me = await meRes.json().catch(() => ({}))
-    setProfile({
-      scg_score: me?.profile?.scg_score ?? 0,
-      scg_bancable: me?.profile?.scg_bancable ?? false,
-      scg_badge: me?.profile?.scg_badge ?? "insuffisant",
-    })
+    setLoadError(null)
+    try {
+      // Score : route serveur avec contrôle de session (087 : profiles.scg_* illisible en session).
+      // Les deux appels partent en parallèle (la page restait longtemps sur le spinner).
+      const [scgRes, reqRes] = await Promise.all([
+        fetch("/api/scg/me", { cache: "no-store" }),
+        fetch("/api/factoring", { cache: "no-store" }),
+      ])
+      if (scgRes.status === 401) {
+        router.replace("/auth/login?redirect=/affacturage")
+        return
+      }
+      if (!scgRes.ok) throw new Error(`score HTTP ${scgRes.status}`)
+      const scgBody = await scgRes.json().catch(() => ({}))
+      const score = scgBody?.score
+      setProfile({
+        scg_score: typeof score?.score_total === "number" ? score.score_total : 0,
+        scg_bancable: score?.bancable === true,
+        scg_badge: typeof score?.badge === "string" ? score.badge : "insuffisant",
+      })
 
-    const res = await fetch("/api/factoring")
-    const data = await res.json().catch(() => ({}))
-    setRequests(data.requests || [])
-    setLoading(false)
+      if (reqRes.ok) {
+        const data = await reqRes.json().catch(() => ({}))
+        setRequests(data.requests || [])
+      } else {
+        console.error("[affacturage] demandes HTTP", reqRes.status)
+        setLoadError("Vos demandes n'ont pas pu être chargées.")
+      }
+    } catch (err) {
+      console.error("[affacturage] chargement", err)
+      setLoadError("Impossible de charger votre éligibilité. Réessayez.")
+    } finally {
+      setLoading(false)
+    }
   }
 
   async function handleSubmit() {
@@ -118,7 +137,24 @@ export default function AffacturagePage() {
           </p>
         </div>
 
-        {/* Éligibilité SCG */}
+        {loadError ? (
+          <div role="alert" data-testid="affacturage-error" className="mb-6 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="mt-1 font-medium underline"
+              onClick={() => {
+                setLoading(true)
+                void load()
+              }}
+            >
+              Réessayer
+            </button>
+          </div>
+        ) : null}
+
+        {/* Éligibilité SCG (masquée si le score n'a pas pu être lu : jamais de « Non éligible » trompeur) */}
+        {profile ? (
         <Card className="mb-6">
           <CardHeader className="pb-3">
             <CardTitle className="text-lg flex items-center gap-2">
@@ -149,6 +185,7 @@ export default function AffacturagePage() {
             )}
           </CardContent>
         </Card>
+        ) : null}
 
         {/* Formulaire de demande */}
         {eligible && (
