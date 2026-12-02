@@ -257,7 +257,7 @@ function LoginForm() {
             {phoneStep === "input" ? (
               <>
                 <div>
-                  <label className="mb-2 block text-sm font-medium text-[#374151]">
+                  <label htmlFor="gwa-phone-input" className="mb-2 block text-sm font-medium text-[#374151]">
                     Ton numéro
                   </label>
                   <PhoneInput
