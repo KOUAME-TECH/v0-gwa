@@ -1,7 +1,6 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { createClient } from "@/lib/supabase/client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -50,202 +49,29 @@ export default function AdminAnalyticsPage() {
   const [data, setData] = useState<AnalyticsData | null>(null)
   const [loading, setLoading] = useState(true)
   const [period, setPeriod] = useState("month")
-  
-  const supabase = createClient()
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     loadAnalytics()
   }, [period])
 
+  // Lecture via l'API admin (rôle vérifié + service role) : en session navigateur,
+  // la RLS ne montrait à l'admin que ses propres commandes (KPI faux).
   async function loadAnalytics() {
     setLoading(true)
-    
-    const now = new Date()
-    const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-    const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0)
-    const periodStart =
-      period === "week"
-        ? new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
-        : period === "year"
-          ? new Date(now.getFullYear(), 0, 1)
-          : thisMonthStart
-
-    // Users
-    const { count: totalUsers } = await supabase
-      .from('profiles')
-      .select('id', { count: 'exact', head: true })
-
-    const { data: usersByTypeData } = await supabase
-      .from('profiles')
-      .select('user_type')
-    
-    const usersByType = Object.entries(
-      (usersByTypeData || []).reduce((acc: Record<string, number>, u) => {
-        acc[u.user_type || 'other'] = (acc[u.user_type || 'other'] || 0) + 1
-        return acc
-      }, {})
-    ).map(([type, count]) => ({ type, count }))
-
-    const { data: usersByCountryData } = await supabase
-      .from('profiles')
-      .select('country')
-    
-    const usersByCountry = Object.entries(
-      (usersByCountryData || []).reduce((acc: Record<string, number>, u) => {
-        acc[u.country || 'Unknown'] = (acc[u.country || 'Unknown'] || 0) + 1
-        return acc
-      }, {})
-    ).map(([country, count]) => ({ country, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 10)
-
-    const { count: newUsersThisMonth } = await supabase
-      .from('profiles')
-      .select('id', { count: 'exact', head: true })
-      .gte('created_at', thisMonthStart.toISOString())
-
-    const { count: newUsersLastMonth } = await supabase
-      .from('profiles')
-      .select('id', { count: 'exact', head: true })
-      .gte('created_at', lastMonthStart.toISOString())
-      .lt('created_at', lastMonthEnd.toISOString())
-
-    // Products
-    const { count: totalProducts } = await supabase
-      .from('products')
-      .select('*', { count: 'exact', head: true })
-      .eq('status', 'active')
-
-    const { data: productsByTypeData } = await supabase
-      .from('products')
-      .select('product_type')
-      .eq('status', 'active')
-    
-    const productsByType = Object.entries(
-      (productsByTypeData || []).reduce((acc: Record<string, number>, p) => {
-        acc[p.product_type || 'other'] = (acc[p.product_type || 'other'] || 0) + 1
-        return acc
-      }, {})
-    ).map(([type, count]) => ({ type, count }))
-
-    const { data: productsByCategoryData } = await supabase
-      .from('products')
-      .select('category_id, categories(name)')
-      .eq('status', 'active')
-    
-    const productsByCategory = Object.entries(
-      (productsByCategoryData || []).reduce((acc: Record<string, number>, p: any) => {
-        const catName = p.categories?.name || 'Other'
-        acc[catName] = (acc[catName] || 0) + 1
-        return acc
-      }, {})
-    ).map(([category, count]) => ({ category, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 10)
-
-    // Orders (filtrées par période sélectionnée pour volume / CA période)
-    let ordersQuery = supabase.from('orders').select('*', { count: 'exact', head: true })
-    if (period !== "all") {
-      ordersQuery = ordersQuery.gte('created_at', periodStart.toISOString())
+    setError(null)
+    try {
+      const res = await fetch(`/api/admin/analytics?period=${encodeURIComponent(period)}`, { cache: "no-store" })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok || !body?.data) {
+        setError(body?.error || `Statistiques indisponibles (HTTP ${res.status})`)
+      } else {
+        setData(body.data as AnalyticsData)
+      }
+    } catch (err) {
+      console.error("[admin/analytics]", err)
+      setError("Statistiques indisponibles")
     }
-    const { count: totalOrders } = await ordersQuery
-
-    let ordersStatusQuery = supabase.from('orders').select('status')
-    if (period !== "all") {
-      ordersStatusQuery = ordersStatusQuery.gte('created_at', periodStart.toISOString())
-    }
-    const { data: ordersByStatusData } = await ordersStatusQuery
-    
-    const ordersByStatus = Object.entries(
-      (ordersByStatusData || []).reduce((acc: Record<string, number>, o) => {
-        acc[o.status || 'unknown'] = (acc[o.status || 'unknown'] || 0) + 1
-        return acc
-      }, {})
-    ).map(([status, count]) => ({ status, count }))
-
-    let revenueQuery = supabase
-      .from('orders')
-      .select('total_amount')
-      .eq('payment_status', 'paid')
-    if (period !== "all") {
-      revenueQuery = revenueQuery.gte('created_at', periodStart.toISOString())
-    }
-    const { data: revenueData } = await revenueQuery
-    
-    const totalRevenue = revenueData?.reduce((sum, o) => sum + (o.total_amount || 0), 0) || 0
-    const averageOrderValue = totalOrders ? totalRevenue / (totalOrders || 1) : 0
-
-    const { data: revenueThisMonthData } = await supabase
-      .from('orders')
-      .select('total_amount')
-      .eq('payment_status', 'paid')
-      .gte('created_at', thisMonthStart.toISOString())
-    
-    const revenueThisMonth = revenueThisMonthData?.reduce((sum, o) => sum + (o.total_amount || 0), 0) || 0
-
-    const { data: revenueLastMonthData } = await supabase
-      .from('orders')
-      .select('total_amount')
-      .eq('payment_status', 'paid')
-      .gte('created_at', lastMonthStart.toISOString())
-      .lt('created_at', lastMonthEnd.toISOString())
-    
-    const revenueLastMonth = revenueLastMonthData?.reduce((sum, o) => sum + (o.total_amount || 0), 0) || 0
-
-    const { count: escrowHeld } = await supabase
-      .from("orders")
-      .select("*", { count: "exact", head: true })
-      .eq("escrow_status", "held")
-
-    const { count: openDisputes } = await supabase
-      .from("disputes")
-      .select("*", { count: "exact", head: true })
-      .in("status", ["open", "under_review"])
-
-    // Cooperatives
-    const { count: totalCooperatives } = await supabase
-      .from('cooperatives')
-      .select('*', { count: 'exact', head: true })
-
-    const { count: verifiedCooperatives } = await supabase
-      .from('cooperatives')
-      .select('*', { count: 'exact', head: true })
-      .eq('is_verified', true)
-
-    // RFQs
-    const { count: totalRfqs } = await supabase
-      .from('rfq_requests')
-      .select('*', { count: 'exact', head: true })
-
-    const { count: openRfqs } = await supabase
-      .from('rfq_requests')
-      .select('*', { count: 'exact', head: true })
-      .eq('status', 'open')
-
-    setData({
-      totalUsers: totalUsers || 0,
-      usersByType,
-      usersByCountry,
-      newUsersThisMonth: newUsersThisMonth || 0,
-      newUsersLastMonth: newUsersLastMonth || 0,
-      totalProducts: totalProducts || 0,
-      productsByType,
-      productsByCategory,
-      totalOrders: totalOrders || 0,
-      ordersByStatus,
-      totalRevenue,
-      revenueThisMonth,
-      revenueLastMonth,
-      averageOrderValue,
-      totalCooperatives: totalCooperatives || 0,
-      verifiedCooperatives: verifiedCooperatives || 0,
-      totalRfqs: totalRfqs || 0,
-      openRfqs: openRfqs || 0,
-      escrowHeld: escrowHeld || 0,
-      openDisputes: openDisputes || 0,
-    })
-
     setLoading(false)
   }
 
@@ -348,7 +174,16 @@ export default function AdminAnalyticsPage() {
     )
   }
 
-  if (!data) return null
+  if (error || !data) {
+    return (
+      <div role="alert" data-testid="analytics-error" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+        <p>{error || "Statistiques indisponibles"}</p>
+        <button type="button" className="mt-1 font-medium underline" onClick={() => void loadAnalytics()}>
+          Réessayer
+        </button>
+      </div>
+    )
+  }
 
   const userGrowth = getGrowthPercent(data.newUsersThisMonth, data.newUsersLastMonth)
   const revenueGrowth = getGrowthPercent(data.revenueThisMonth, data.revenueLastMonth)

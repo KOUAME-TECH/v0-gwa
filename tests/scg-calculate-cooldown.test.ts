@@ -6,7 +6,10 @@ vi.mock("server-only", () => ({}))
 const state = {
   userId: "u1" as string | null,
   isAdmin: false,
+  adminRole: "super_admin" as string,
   adminRoleError: false,
+  audits: [] as Record<string, unknown>[],
+  auditError: false,
   latest: null as { model_version: string | null; created_at: string } | null,
   latestError: false,
   rateOk: true,
@@ -24,6 +27,12 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/supabase/admin", () => {
   const chain = (table: string): any => {
     const q: any = {
+      insert: async (row: Record<string, unknown>) => {
+        if (table !== "audit_logs") return { error: null }
+        if (state.auditError) return { error: { message: "boom" } }
+        state.audits.push(row)
+        return { error: null }
+      },
       select: () => q,
       eq: () => q,
       order: () => q,
@@ -32,7 +41,7 @@ vi.mock("@/lib/supabase/admin", () => {
         if (table === "admin_roles") {
           return state.adminRoleError
             ? { data: null, error: { message: "boom" } }
-            : { data: state.isAdmin ? { id: "r1" } : null, error: null }
+            : { data: state.isAdmin ? { id: "r1", role: state.adminRole } : null, error: null }
         }
         if (table === "scg_scores") {
           return state.latestError ? { data: null, error: { message: "boom" } } : { data: state.latest, error: null }
@@ -64,6 +73,7 @@ vi.mock("@/lib/scg/persist", () => ({
 }))
 
 const HOUR = 3_600_000
+const TARGET = "11111111-2222-4333-8444-555555555555"
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString()
 
 async function call(body: Record<string, unknown> = {}) {
@@ -81,7 +91,10 @@ beforeEach(() => {
   Object.assign(state, {
     userId: "u1",
     isAdmin: false,
+    adminRole: "super_admin",
     adminRoleError: false,
+    audits: [],
+    auditError: false,
     latest: null,
     latestError: false,
     rateOk: true,
@@ -169,31 +182,76 @@ describe("POST /api/scg/calculate — chemin admin", () => {
     state.isAdmin = true
   })
 
-  it("admin avec force sur un autre profil dans le cooldown → calcul et écriture, sans rate limit", async () => {
+  it("super_admin avec force + motif sur un autre profil dans le cooldown → journal puis calcul, sans rate limit", async () => {
     state.latest = { model_version: "5c-v1", created_at: iso(HOUR) }
-    const res = await call({ userId: "target", force: true })
+    const res = await call({ userId: TARGET, force: true, reason: "  Correction après litige   clos  " })
     expect(res.status).toBe(200)
-    expect(state.persisted).toEqual(["target"])
+    expect(state.persisted).toEqual([TARGET])
     expect(state.rateCalls).toEqual([])
+    expect(state.audits).toHaveLength(1)
+    expect(state.audits[0]).toMatchObject({
+      action: "scg_force_recalculate",
+      user_id: "u1",
+      target_id: TARGET,
+      target_type: "profile",
+      severity: "warning",
+      metadata: { reason: "Correction après litige clos", role: "super_admin" },
+    })
+  })
+
+  it("force par un admin non super_admin (admin, support) → 403, ni journal ni écriture", async () => {
+    state.latest = { model_version: "5c-v1", created_at: iso(HOUR) }
+    for (const role of ["admin", "support", "finance_admin", "moderator"]) {
+      state.adminRole = role
+      const res = await call({ userId: TARGET, force: true, reason: "Motif suffisamment long" })
+      expect(res.status).toBe(403)
+      expect((await res.json()).code).toBe("SCG_FORCE_FORBIDDEN")
+    }
+    expect(state.persisted).toEqual([])
+    expect(state.audits).toEqual([])
+  })
+
+  it("force sans motif ou motif < 10 caractères → 400, ni journal ni écriture", async () => {
+    for (const reason of [undefined, "", "   court  ", "123456789", 42]) {
+      const res = await call({ userId: TARGET, force: true, reason })
+      expect(res.status).toBe(400)
+      expect((await res.json()).code).toBe("SCG_FORCE_REASON_REQUIRED")
+    }
+    expect(state.persisted).toEqual([])
+    expect(state.audits).toEqual([])
+  })
+
+  it("journal en échec → 500 et aucun recalcul (échec fermé)", async () => {
+    state.auditError = true
+    const res = await call({ userId: TARGET, force: true, reason: "Motif suffisamment long" })
+    expect(res.status).toBe(500)
+    expect(state.persisted).toEqual([])
+    expect(state.aggregated).toEqual([])
+  })
+
+  it("profil cible qui n'est pas un UUID → 400", async () => {
+    const res = await call({ userId: "target", force: true, reason: "Motif suffisamment long" })
+    expect(res.status).toBe(400)
+    expect(state.persisted).toEqual([])
   })
 
   it("admin sans force : le cooldown s'applique aussi", async () => {
     state.latest = { model_version: "5c-v1", created_at: iso(HOUR) }
-    const res = await call({ userId: "target" })
+    const res = await call({ userId: TARGET })
     expect(res.status).toBe(429)
     expect(state.persisted).toEqual([])
   })
 
   it("non-admin visant un autre userId → 403", async () => {
     state.isAdmin = false
-    const res = await call({ userId: "target", force: true })
+    const res = await call({ userId: TARGET, force: true, reason: "Motif suffisamment long" })
     expect(res.status).toBe(403)
     expect(state.persisted).toEqual([])
   })
 
   it("rôle admin illisible → 500 (pas d'élévation implicite)", async () => {
     state.adminRoleError = true
-    expect((await call({ userId: "target", force: true })).status).toBe(500)
+    expect((await call({ userId: TARGET, force: true, reason: "Motif suffisamment long" })).status).toBe(500)
     expect(state.persisted).toEqual([])
   })
 })

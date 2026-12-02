@@ -1,31 +1,27 @@
 import { describe, it, expect } from "vitest"
+import { readFileSync } from "node:fs"
+import { roleCanRequestFactoring } from "@/lib/factoring/eligibility"
 
-/** Guard mirror — même règle que POST /api/factoring */
-import {
-  roleCanRequestFactoring,
-  isFactoringEligible,
-} from "@/lib/factoring/eligibility"
-
-describe("API factoring — gates rôle + SCG (P0)", () => {
-  it("acheteur bancable ne passe pas le gate rôle", () => {
-    const roleOk = roleCanRequestFactoring("acheteur")
-    const scgOk = isFactoringEligible({ scg_bancable: true, scg_score: 900 })
-    expect(roleOk).toBe(false)
-    expect(scgOk).toBe(true)
-    // L'API doit refuser si !roleOk même si scgOk
-    expect(roleOk && scgOk).toBe(false)
+/**
+ * Gates de POST /api/factoring après B0 :
+ *  - drapeau `factoring` (fail-closed) ;
+ *  - rôle vendeur (producteur / coopérative) ;
+ *  - PLUS de refus automatique sur le SCG : revue humaine (avis juridique du 25/11).
+ * Comportement HTTP détaillé : tests/backoffice-b0.test.ts.
+ */
+describe("API factoring — gates (B0)", () => {
+  it("acheteur refusé par le gate rôle, même avec un bon score", () => {
+    expect(roleCanRequestFactoring("acheteur")).toBe(false)
   })
 
-  it("producteur non bancable refuse SCG", () => {
-    const roleOk = roleCanRequestFactoring("producteur")
-    const scgOk = isFactoringEligible({ scg_bancable: false, scg_score: 200 })
-    expect(roleOk && scgOk).toBe(false)
+  it("producteur et coopérative passent le gate rôle, quel que soit le score", () => {
+    expect(roleCanRequestFactoring("producteur")).toBe(true)
+    expect(roleCanRequestFactoring("cooperative")).toBe(true)
   })
 
-  it("coopérative bancable acceptée", () => {
-    expect(
-      roleCanRequestFactoring("cooperative") &&
-        isFactoringEligible({ scg_bancable: true, scg_score: 500 }),
-    ).toBe(true)
+  it("la route n'applique plus de seuil SCG et vérifie le drapeau", () => {
+    const src = readFileSync("app/api/factoring/route.ts", "utf8")
+    expect(src).not.toMatch(/isFactoringEligible|SCG_NOT_ELIGIBLE/)
+    expect(src).toMatch(/isFactoringEnabled\(\)/)
   })
 })

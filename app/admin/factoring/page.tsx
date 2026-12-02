@@ -58,6 +58,8 @@ export default function AdminFactoringPage() {
   const [notes, setNotes] = useState("")
   const [processing, setProcessing] = useState(false)
   const [callerRole, setCallerRole] = useState<AdminRole | null>(null)
+  const [factoringEnabled, setFactoringEnabled] = useState(true)
+  const [decisionError, setDecisionError] = useState<string | null>(null)
 
   useEffect(() => {
     void loadCallerRole()
@@ -84,11 +86,13 @@ export default function AdminFactoringPage() {
     const res = await fetch("/api/factoring?scope=all")
     const data = await res.json().catch(() => ({}))
     setRequests(data.requests || [])
+    setFactoringEnabled(data.factoring_enabled !== false)
     setLoading(false)
   }
 
   async function decide(action: "approve" | "reject" | "disburse") {
     if (!selected) return
+    setDecisionError(null)
     setProcessing(true)
     const res = await fetch(`/api/admin/factoring/${selected.id}`, {
       method: "PATCH",
@@ -100,6 +104,9 @@ export default function AdminFactoringPage() {
       setSelected(null)
       setNotes("")
       await load()
+    } else {
+      const data = await res.json().catch(() => ({}))
+      setDecisionError(data.error || "Décision impossible")
     }
   }
 
@@ -177,6 +184,13 @@ export default function AdminFactoringPage() {
           </Button>
         </div>
       </div>
+
+      {!factoringEnabled && (
+        <div role="status" data-testid="factoring-disabled" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+          Service d'affacturage désactivé (drapeau « factoring » éteint). La file reste consultable ;
+          seuls les refus sont possibles, ni approbation ni décaissement.
+        </div>
+      )}
 
       <div className="grid gap-4 md:grid-cols-3">
         <Card>
@@ -272,6 +286,9 @@ export default function AdminFactoringPage() {
                   onChange={(e) => setNotes(e.target.value)}
                 />
               </div>
+              {decisionError && (
+                <p role="alert" className="text-sm text-red-700">{decisionError}</p>
+              )}
             </div>
           )}
           <DialogFooter className="flex-wrap gap-2">
@@ -283,13 +300,13 @@ export default function AdminFactoringPage() {
                 <Button variant="destructive" onClick={() => decide("reject")} disabled={processing}>
                   Refuser
                 </Button>
-                <Button onClick={() => decide("approve")} disabled={processing}>
+                <Button onClick={() => decide("approve")} disabled={processing || !factoringEnabled}>
                   Approuver
                 </Button>
               </>
             )}
             {selected?.status === "approved" && canDisburse && (
-              <Button onClick={() => decide("disburse")} disabled={processing} className="bg-green-600 hover:bg-green-700">
+              <Button onClick={() => decide("disburse")} disabled={processing || !factoringEnabled} className="bg-green-600 hover:bg-green-700">
                 Marquer décaissée
               </Button>
             )}
