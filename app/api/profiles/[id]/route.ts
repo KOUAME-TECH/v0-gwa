@@ -7,7 +7,8 @@ import { sanitizeHtml, sanitizePlainText } from "@/lib/security/validation"
 import { applySelfRoleChoice } from "@/lib/profile/privileged"
 
 const PUBLIC_FIELDS =
-  "id, full_name, avatar_url, bio, user_type, sub_type, country, city, is_verified, rating, total_reviews, scg_score, scg_badge, scg_bancable, created_at"
+  "id, full_name, avatar_url, bio, user_type, sub_type, country, city, is_verified, rating, total_reviews, created_at"
+// Le score SCG (scg_*) n'est jamais renvoyé aux non-propriétaires (087) : propriétaire → /api/auth/me, banque/admin → /api/scg/[profileId].
 
 const OWNER_EXTRA_FIELDS =
   ", email, phone, address, auth_method, preferred_language, digest_enabled, profile_completion_pct, onboarding_completed_at, scg_calculated_at, updated_at"
