@@ -3,11 +3,12 @@ import { assertSameOrigin } from "@/lib/security/csrf"
 import { requireUser } from "@/lib/auth/require-admin"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
+import { roleCanRequestFactoring } from "@/lib/factoring/eligibility"
 import {
-  FACTORING_MIN_SCORE,
-  isFactoringEligible,
-  roleCanRequestFactoring,
-} from "@/lib/factoring/eligibility"
+  FACTORING_NO_STORE,
+  factoringDisabledResponse,
+  isFactoringEnabled,
+} from "@/lib/factoring/flag"
 import { factoringQueuePriority } from "@/lib/pricing/entitlements"
 import {
   canUseAdvancedCoopFeatures,
@@ -16,14 +17,9 @@ import {
   hasLegalDocuments,
 } from "@/lib/cooperatives/validation-policy"
 
-/** Seuil d'éligibilité affacturage (aligné sur bancable du moteur SCG) */
-const SCG_SEUIL_ELIGIBILITE = FACTORING_MIN_SCORE
-
 /** Demandes d'affacturage : données personnelles et financières, jamais en cache partagé, quel que soit le statut. */
-const NO_STORE = "private, no-store"
-
 function withNoStore<T extends Response>(res: T): T {
-  res.headers.set("Cache-Control", NO_STORE)
+  res.headers.set("Cache-Control", FACTORING_NO_STORE["Cache-Control"])
   return res
 }
 // Réponse CSRF (403) : même en-tête. Le nom « csrf… » garde la forme « return csrf… » vérifiée par security-lot-c-csrf.
@@ -31,8 +27,18 @@ const csrfNoStore = withNoStore
 
 /**
  * GET /api/factoring — demandes de l'utilisateur (ou toutes si admin)
- * POST /api/factoring — créer une demande (gate éligibilité SCG) + snapshot SCG
+ * POST /api/factoring — créer une demande (revue humaine) + snapshot SCG
+ *
+ * Drapeau `factoring` éteint → 503 FACTORING_DISABLED pour les membres (GET et POST).
+ * Seule la file admin (scope=all) reste lisible, pour traiter l'existant.
+ * Aucun refus automatique fondé sur le SCG : le score est un instantané d'aide à la
+ * décision, la demande part toujours en revue humaine (pending).
+ * Toutes les réponses : Cache-Control private, no-store.
  */
+function json(body: unknown, status = 200) {
+  return NextResponse.json(body, { status, headers: FACTORING_NO_STORE })
+}
+
 export async function GET(request: NextRequest) {
   return withNoStore(await handleGet(request))
 }
@@ -47,8 +53,12 @@ async function handleGet(request: NextRequest) {
   try {
     const { user, error } = await requireUser()
     if (!user) {
-      return NextResponse.json({ error: error || "Non authentifié" }, { status: 401 })
+      return json({ error: error || "Non authentifié" }, 401)
     }
+
+    const enabled = await isFactoringEnabled()
+    const scope = request.nextUrl.searchParams.get("scope") || "own"
+    if (!enabled && scope !== "all") return factoringDisabledResponse()
 
     const admin = createAdminClient()
 
@@ -60,7 +70,7 @@ async function handleGet(request: NextRequest) {
       .eq("is_active", true)
       .maybeSingle()
 
-    const scope = request.nextUrl.searchParams.get("scope") || "own"
+    if (!enabled && !adminRole) return factoringDisabledResponse()
 
     if (adminRole && scope === "all") {
       const { data, error: qErr } = await admin
@@ -71,7 +81,8 @@ async function handleGet(request: NextRequest) {
         .order("created_at", { ascending: false })
         .limit(200)
       if (qErr) {
-        return NextResponse.json({ error: qErr.message }, { status: 500 })
+        console.error("[api/factoring GET all]", qErr.message)
+        return json({ error: "Lecture de la file impossible" }, 500)
       }
       const sorted = [...(data ?? [])].sort((a, b) => {
         const pa = Number((a as { queue_priority?: number }).queue_priority) || 0
@@ -81,7 +92,7 @@ async function handleGet(request: NextRequest) {
           Date.parse(String(a.created_at)) - Date.parse(String(b.created_at))
         )
       })
-      return NextResponse.json({ requests: sorted, is_admin: true })
+      return json({ requests: sorted, is_admin: true, factoring_enabled: enabled })
     }
 
     const { data, error: qErr } = await admin
@@ -92,25 +103,28 @@ async function handleGet(request: NextRequest) {
       .limit(100)
 
     if (qErr) {
-      return NextResponse.json({ error: qErr.message }, { status: 500 })
+      console.error("[api/factoring GET]", qErr.message)
+      return json({ error: "Lecture des demandes impossible" }, 500)
     }
-    return NextResponse.json({ requests: data ?? [], is_admin: !!adminRole })
+    return json({ requests: data ?? [], is_admin: !!adminRole, factoring_enabled: enabled })
   } catch (err) {
     console.error("[api/factoring GET]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500 })
+    return json({ error: "Erreur serveur" }, 500)
   }
 }
 
 async function handlePost(request: NextRequest) {
   try {
+    if (!(await isFactoringEnabled())) return factoringDisabledResponse()
+
     const rate = await checkRateLimit("API_CREATE")
     if (!rate.success) {
-      return NextResponse.json({ error: "Trop de requêtes" }, { status: 429 })
+      return json({ error: "Trop de requêtes" }, 429)
     }
 
     const { user, error } = await requireUser()
     if (!user) {
-      return NextResponse.json({ error: error || "Non authentifié" }, { status: 401 })
+      return json({ error: error || "Non authentifié" }, 401)
     }
 
     const body = await request.json().catch(() => ({}))
@@ -118,10 +132,10 @@ async function handlePost(request: NextRequest) {
     const orderId = body?.order_id ? String(body.order_id) : null
 
     if (!Number.isFinite(amount) || amount <= 0) {
-      return NextResponse.json({ error: "Montant invalide" }, { status: 400 })
+      return json({ error: "Montant invalide" }, 400)
     }
     if (amount > 500_000_000) {
-      return NextResponse.json({ error: "Montant trop élevé" }, { status: 400 })
+      return json({ error: "Montant trop élevé" }, 400)
     }
 
     const admin = createAdminClient()
@@ -136,15 +150,12 @@ async function handlePost(request: NextRequest) {
       .maybeSingle()
 
     if (!roleCanRequestFactoring(profile?.user_type)) {
-      return NextResponse.json(
-        {
+      return json({
           error:
             "Seuls les producteurs et coopératives peuvent demander de l'affacturage.",
           code: "ROLE_NOT_ELIGIBLE",
           user_type: profile?.user_type ?? null,
-        },
-        { status: 403 },
-      )
+        }, 403)
     }
 
     // Coop restricted → pas d'affacturage (feature avancée)
@@ -169,37 +180,19 @@ async function handlePost(request: NextRequest) {
           adminStatus: coop.validation_status,
         }).access
         if (!canUseAdvancedCoopFeatures(access)) {
-          return NextResponse.json(
-            {
+          return json({
               error:
                 "Affacturage réservé aux coopératives qualifiées (membres + docs). Fonctions de base restent ouvertes.",
               code: "COOP_ADVANCED_RESTRICTED",
               access,
-            },
-            { status: 403 },
-          )
+            }, 403)
         }
       }
     }
 
-    const score = profile?.scg_score ?? 0
-    const eligible = isFactoringEligible({
-      scg_bancable: profile?.scg_bancable,
-      scg_score: score,
-    })
-
-    if (!eligible) {
-      return NextResponse.json(
-        {
-          error:
-            "Profil non éligible à l'affacturage. Un score SCG suffisant (bancable) est requis.",
-          code: "SCG_NOT_ELIGIBLE",
-          scg_score: score,
-          seuil: SCG_SEUIL_ELIGIBILITE,
-        },
-        { status: 403 },
-      )
-    }
+    // Aucun refus automatique sur le SCG (avis du 25/11, art. 25 loi 2013-450) :
+    // le score est figé comme instantané pour la revue humaine.
+    const score = profile?.scg_score ?? null
 
     const queuePriority = factoringQueuePriority(profile?.subscription_tier)
 
@@ -211,10 +204,7 @@ async function handlePost(request: NextRequest) {
         .eq("id", orderId)
         .maybeSingle()
       if (!order || (order.seller_id !== user.id && order.buyer_id !== user.id)) {
-        return NextResponse.json(
-          { error: "Commande invalide ou non associée à votre compte" },
-          { status: 400 },
-        )
+        return json({ error: "Commande invalide ou non associée à votre compte" }, 400)
       }
     }
 
@@ -247,10 +237,7 @@ async function handlePost(request: NextRequest) {
 
     if (insErr || !created) {
       console.error("[api/factoring POST]", insErr?.message)
-      return NextResponse.json(
-        { error: insErr?.message || "Création échouée" },
-        { status: 400 },
-      )
+      return json({ error: "Création de la demande impossible" }, 400)
     }
 
     // Notifier les admins (file d'affacturage)
@@ -274,9 +261,9 @@ async function handlePost(request: NextRequest) {
       )
     }
 
-    return NextResponse.json({ request: created }, { status: 201 })
+    return json({ request: created }, 201)
   } catch (err) {
     console.error("[api/factoring POST]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500 })
+    return json({ error: "Erreur serveur" }, 500)
   }
 }
