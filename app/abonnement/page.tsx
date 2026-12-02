@@ -32,6 +32,8 @@ export default function AbonnementPage() {
   const [userType, setUserType] = useState<string | null>(null)
   const [pendingTier, setPendingTier] = useState<string | null>(null)
   const [plans, setPlans] = useState<PricingPlanInput[] | null>(null)
+  /** Paliers sur devis (grille v2 active) : pas de demande en libre-service, contact équipe. */
+  const [quoteOnlyTiers, setQuoteOnlyTiers] = useState<string[]>([])
 
   const refresh = useCallback(async () => {
     const supabase = createClient()
@@ -48,6 +50,7 @@ export default function AbonnementPage() {
     if (res.ok) {
       setTier(normalizeSubscriptionTier(data.tier))
       setUserType(data.user_type || null)
+      setQuoteOnlyTiers(Array.isArray(data.quote_only_tiers) ? data.quote_only_tiers : [])
       if (data.latestRequest?.status === "pending") {
         setPendingTier(data.latestRequest.requested_tier)
       } else {
@@ -71,7 +74,7 @@ export default function AbonnementPage() {
   }, [refresh])
 
   const requestPlan = async (plan: SellerPlan) => {
-    if (plan.tier === "free" || plan.tier === tier) return
+    if (plan.tier === "free" || plan.tier === tier || quoteOnlyTiers.includes(plan.tier)) return
     setBusy(plan.tier)
     try {
       const res = await fetch("/api/subscriptions/request", {
@@ -214,7 +217,24 @@ export default function AbonnementPage() {
                   ))}
                 </ul>
 
-                {seller && seed.name !== "FREE" && (
+                {seller && seed.name !== "FREE" && quoteOnlyTiers.includes(tierKey) && !isCurrent && (
+                  <div className="mt-4 space-y-2" data-testid="quote-only">
+                    <p className="text-xs text-[#4B5563]">
+                      Sur devis : un administrateur GWA attribue cette offre après étude de ton dossier.
+                    </p>
+                    <a
+                      href={`${WHATSAPP_LINK}?text=${encodeURIComponent(`Bonjour GWA, je souhaite un devis pour l’offre ${seed.displayName || seed.name}.`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex min-h-11 w-full items-center justify-center rounded-md border border-[#2F7D32] px-4 text-sm font-medium text-[#2F7D32]"
+                    >
+                      <MessageCircle className="h-4 w-4 mr-2" />
+                      Demander un devis
+                    </a>
+                  </div>
+                )}
+
+                {seller && seed.name !== "FREE" && !quoteOnlyTiers.includes(tierKey) && (
                   <Button
                     className="w-full mt-4 bg-[#2F7D32] hover:bg-[#256025]"
                     disabled={isCurrent || busy === tierKey}
