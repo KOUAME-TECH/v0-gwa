@@ -2,7 +2,6 @@
 
 import { useState, useEffect, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
-import { createClient } from "@/lib/supabase/client"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -106,39 +105,39 @@ function AdminProductsContent() {
     router.replace(qs ? `/admin/products?${qs}` : "/admin/products", { scroll: false })
   }, [filterStatus, filterType, router])
 
-  const fetchProducts = async () => {
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  // Lecture via GET /api/admin/products (rôle vérifié + service role) : en session
+  // navigateur, la RLS masquait les produits en attente de modération.
+  const loadProducts = async (params: URLSearchParams, withCount: boolean) => {
     setLoading(true)
-    const supabase = createClient()
-
-    let query = supabase
-      .from("products")
-      .select(`
-        *,
-        seller:profiles!products_seller_id_fkey(id, full_name, avatar_url, is_verified),
-        category:categories!products_category_id_fkey(name)
-      `, { count: "exact" })
-      .order("created_at", { ascending: false })
-      .range(page * pageSize, (page + 1) * pageSize - 1)
-
-    if (filterStatus !== "all") {
-      query = query.eq("moderation_status", filterStatus)
-    }
-
-    if (filterType !== "all") {
-      query = query.eq("product_type", filterType)
-    }
-
-    const { data, count, error } = await query
-
-    if (!error && data) {
-      setProducts(data.map(p => ({
-        ...p,
-        seller: Array.isArray(p.seller) ? p.seller[0] : p.seller,
-        category: Array.isArray(p.category) ? p.category[0] : p.category
-      })) as Product[])
-      setTotalCount(count || 0)
+    setLoadError(null)
+    try {
+      const res = await fetch(`/api/admin/products?${params.toString()}`, { cache: "no-store" })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setLoadError(body?.error || `Lecture des produits impossible (HTTP ${res.status})`)
+      } else {
+        const rows = (Array.isArray(body.products) ? body.products : []) as Array<Record<string, unknown>>
+        setProducts(rows.map((p) => ({
+          ...p,
+          seller: Array.isArray(p.seller) ? p.seller[0] : p.seller,
+          category: Array.isArray(p.category) ? p.category[0] : p.category,
+        })) as unknown as Product[])
+        if (withCount) setTotalCount(Number(body.count) || 0)
+      }
+    } catch (err) {
+      console.error("[admin/products]", err)
+      setLoadError("Lecture des produits impossible")
     }
     setLoading(false)
+  }
+
+  const fetchProducts = async () => {
+    const params = new URLSearchParams({ page: String(page) })
+    if (filterStatus !== "all") params.set("status", filterStatus)
+    if (filterType !== "all") params.set("type", filterType)
+    await loadProducts(params, true)
   }
 
   const searchProducts = async () => {
@@ -146,29 +145,7 @@ function AdminProductsContent() {
       fetchProducts()
       return
     }
-
-    setLoading(true)
-    const supabase = createClient()
-
-    const { data, error } = await supabase
-      .from("products")
-      .select(`
-        *,
-        seller:profiles!products_seller_id_fkey(id, full_name, avatar_url, is_verified),
-        category:categories!products_category_id_fkey(name)
-      `)
-      .ilike("name", `%${searchQuery}%`)
-      .order("created_at", { ascending: false })
-      .limit(50)
-
-    if (!error && data) {
-      setProducts(data.map(p => ({
-        ...p,
-        seller: Array.isArray(p.seller) ? p.seller[0] : p.seller,
-        category: Array.isArray(p.category) ? p.category[0] : p.category
-      })) as Product[])
-    }
-    setLoading(false)
+    await loadProducts(new URLSearchParams({ q: searchQuery.trim() }), false)
   }
 
   const handleModeration = async () => {
@@ -326,6 +303,11 @@ function AdminProductsContent() {
           </div>
         </CardHeader>
         <CardContent>
+          {loadError && (
+            <div role="alert" data-testid="products-error" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+              {loadError}
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <RefreshCw className="h-6 w-6 animate-spin text-muted-foreground" />
