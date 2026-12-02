@@ -1,9 +1,12 @@
 import "server-only"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { subscriptionTierForPlan } from "@/lib/pricing/quote"
+import { gridContext } from "@/lib/pricing/grid"
+import { loadGridParams, readSurplusMode } from "@/lib/pricing/grid-server"
 
 type PlanRow = {
   id: string
+  code?: string | null
   name: string
   target: string
   switch_threshold: number | null
@@ -62,18 +65,34 @@ export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus
 
   const { data: profile } = await admin
     .from("profiles")
-    .select("pricing_plan_id, user_type")
+    .select("pricing_plan_id, user_type, country")
     .eq("id", sellerId)
     .maybeSingle()
   if (!profile?.pricing_plan_id) return empty
 
   const { data: plan } = await admin
     .from("pricing_plans")
-    .select("id, name, target, switch_threshold, next_plan_id, is_active")
+    .select("id, code, name, target, switch_threshold, next_plan_id, is_active")
     .eq("id", profile.pricing_plan_id)
     .maybeSingle()
-  const current = plan as PlanRow | null
-  if (!current) return empty
+  const loaded = plan as PlanRow | null
+  if (!loaded) return empty
+  let current: PlanRow = loaded
+
+  // Grille v2 (mode grid) : seuil et palier de bascule viennent de la grille (source unique de la v2).
+  // À l'activation, pricing_plans.switch_threshold est dérivé de cette grille (300 000 / 1 200 000) ;
+  // en legacy, on lit encore pricing_plans (valeurs prod : 250 000 / 1 000 000). Jamais de bascule
+  // automatique vers une offre sur devis (Fédération).
+  let nextFilter: { column: "id" | "code"; value: string } | null = loaded.next_plan_id
+    ? { column: "id", value: loaded.next_plan_id }
+    : null
+  if ((await readSurplusMode(admin)) === "grid") {
+    const ctx = gridContext(await loadGridParams(admin), loaded.code || loaded.name, profile.country)
+    if (ctx) {
+      current = { ...loaded, switch_threshold: ctx.tier.switch_threshold }
+      nextFilter = ctx.tier.switch_to_plan_code ? { column: "code", value: ctx.tier.switch_to_plan_code } : null
+    }
+  }
 
   const volume = await monthlyDeliveredVolume(sellerId, period)
   const base: SwitchStatus = {
@@ -82,16 +101,20 @@ export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus
     threshold: current.switch_threshold,
     current_plan: current.name,
   }
-  if (!current.switch_threshold || !current.next_plan_id || volume <= current.switch_threshold) {
+  if (!current.switch_threshold || !nextFilter || volume <= current.switch_threshold) {
     return base
   }
 
   const { data: next } = await admin
     .from("pricing_plans")
-    .select("id, name, target, is_active")
-    .eq("id", current.next_plan_id)
+    .select("id, code, name, target, is_active")
+    .eq(nextFilter.column, nextFilter.value)
     .maybeSingle()
   if (!next?.is_active || next.target !== current.target) return base
+  if ((await readSurplusMode(admin)) === "grid") {
+    const nextCtx = gridContext(await loadGridParams(admin), next.code || next.name, profile.country)
+    if (nextCtx?.tier.quote_only) return base
+  }
 
   const status: SwitchStatus = {
     ...base,

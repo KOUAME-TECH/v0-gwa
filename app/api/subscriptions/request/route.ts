@@ -11,6 +11,10 @@ import {
 } from "@/lib/pricing/service-fee"
 import { legacyTierPlanName, pricingPlanMatchFilter } from "@/lib/pricing/quote"
 import { isSellerRole } from "@/lib/dashboard/routing"
+import { quoteOnlyTiersFor } from "@/lib/pricing/grid-server"
+
+const QUOTE_ONLY_ERROR =
+  "Cette offre est sur devis : contacte l’équipe GWA, un administrateur l’attribue après étude."
 
 const REQUESTABLE: SubscriptionTier[] = ["starter", "pro", "enterprise"]
 
@@ -48,7 +52,7 @@ export async function POST(request: NextRequest) {
     // 087 : phone hors liste blanche → lecture service_role de SA ligne (id = session).
     const { data: profile } = await createAdminClient()
       .from("profiles")
-      .select("subscription_tier, user_type, full_name, phone")
+      .select("subscription_tier, user_type, full_name, phone, country")
       .eq("id", user.id)
       .maybeSingle()
 
@@ -71,6 +75,16 @@ export async function POST(request: NextRequest) {
     }
 
     const admin = createAdminClient()
+    // Grille v2 (mode grid) : une offre sur devis (Fédération) n'est jamais souscrite en libre-service.
+    // Vérifié AVANT toute écriture : la demande en cours éventuelle n'est pas annulée.
+    const quoteOnly = await quoteOnlyTiersFor(admin, {
+      user_type: profile?.user_type,
+      country: profile?.country,
+    })
+    if (quoteOnly.includes(tier)) {
+      return NextResponse.json({ error: QUOTE_ONLY_ERROR, code: "QUOTE_ONLY" }, { status: 403 })
+    }
+
     // Annuler les pending précédents du même user
     await admin
       .from("subscription_requests")
@@ -149,10 +163,19 @@ export async function GET() {
       .limit(1)
       .maybeSingle()
 
+    // Pays hors liste blanche 087 possible : lecture service_role de SA ligne (id = session).
+    const admin = createAdminClient()
+    const { data: own } = await admin.from("profiles").select("country").eq("id", user.id).maybeSingle()
+    const quoteOnlyTiers = await quoteOnlyTiersFor(admin, {
+      user_type: profile?.user_type,
+      country: own?.country,
+    })
+
     return NextResponse.json({
       tier: normalizeSubscriptionTier(profile?.subscription_tier),
       user_type: profile?.user_type,
       latestRequest: latest,
+      quote_only_tiers: quoteOnlyTiers,
     })
   } catch (err) {
     console.error("[api/subscriptions/request GET]", err)

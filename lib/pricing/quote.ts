@@ -5,11 +5,15 @@
  * Franchise inactive si seuil ou plafond vaut 0 (cas COOP_ENTERPRISE : taux seul).
  */
 
+import { gridContext, quoteGrid, type GridParams } from "@/lib/pricing/grid"
+
 export type PricingTarget = "producer" | "cooperative"
 
 export type PricingPlanInput = {
   /** Code stable, inchangé pour les clés et les commandes déjà créées. */
   name: string
+  /** pricing_plans.code quand la ligne vient de la base (name peut alors être le nom affiché). */
+  code?: string | null
   /** Nom affiché. Peut changer sans casser les commandes. */
   displayName?: string
   target: PricingTarget
@@ -56,8 +60,9 @@ export function roundFcfa(value: number): number {
  * Règle du surplus au-dessus du seuil de franchise (platform_settings.franchise_surplus_mode).
  * - "legacy" (défaut) : comportement historique. Coopératives : franchise_surplus_rate ; producteurs : 0.
  * - "commission_minus_1pt" : surplus = commission du palier − 1 point (plancher 0), producteurs et coopératives.
+ * - "grid" (089) : grille v2 par pays (lib/pricing/grid.ts) ; sans grille pour l'offre, comportement legacy.
  */
-export type FranchiseSurplusMode = "legacy" | "commission_minus_1pt"
+export type FranchiseSurplusMode = "legacy" | "commission_minus_1pt" | "grid"
 
 export type QuoteOptions = {
   /** Mode "legacy" : surplus des coopératives (platform_settings.franchise_surplus_rate). */
@@ -66,10 +71,19 @@ export type QuoteOptions = {
   franchiseSurplusMode?: FranchiseSurplusMode | null
   /** Frais acheteur fixes de platform_settings : passent devant ceux du plan (COALESCE SQL). */
   buyerServiceFeeFixed?: number | null
+  /** Mode "grid" : paramètres par pays (089) et pays brut du vendeur (profiles.country). */
+  grid?: GridParams | null
+  country?: string | null
 }
 
 export function normalizeSurplusMode(value: unknown): FranchiseSurplusMode {
-  return value === "commission_minus_1pt" ? "commission_minus_1pt" : "legacy"
+  if (value === "commission_minus_1pt" || value === "grid") return value
+  return "legacy"
+}
+
+/** Code stable de l'offre (pricing_plans.code), sinon name. */
+export function planCodeOf(plan: Pick<PricingPlanInput, "name" | "code">): string {
+  return plan.code || plan.name
 }
 
 /** Taux de surplus du mode commission − 1 point : commission_rate (4 décimales) − 0,01, plancher 0. */
@@ -89,6 +103,10 @@ export function quotePricing(
   productPrice: number,
   options?: QuoteOptions,
 ): PricingQuote {
+  if (normalizeSurplusMode(options?.franchiseSurplusMode) === "grid") {
+    const ctx = gridContext(options?.grid, planCodeOf(plan), options?.country)
+    if (ctx) return quoteGrid(ctx.tier, ctx.country, productPrice)
+  }
   const price = roundFcfa(Math.max(0, productPrice))
   const rate = Number(plan.commission_rate) || 0
   const threshold = Number(plan.franchise_threshold) || 0
