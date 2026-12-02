@@ -52,7 +52,7 @@ describe("GET /api/scg/me", () => {
     const { GET } = await import("@/app/api/scg/me/route")
     const res = await GET(new Request("http://x/api/scg/me?profileId=autre&userId=autre"))
     expect(res.status).toBe(200)
-    expect(res.headers.get("Cache-Control")).toBe("no-store")
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store")
     const body = await res.json()
     expect(body.score.score_total).toBe(137)
     expect(body.score.calculated_at).toBe("2026-12-02T09:52:00Z")
