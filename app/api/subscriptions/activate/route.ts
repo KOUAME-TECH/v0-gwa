@@ -6,6 +6,7 @@ import { sanitizeForQuery } from "@/lib/security/validation"
 import { normalizeSubscriptionTier } from "@/lib/pricing/service-fee"
 import { legacyTierPlanName, pricingPlanMatchFilter } from "@/lib/pricing/quote"
 import { isSellerRole } from "@/lib/dashboard/routing"
+import { isQuoteOnlyPlan } from "@/lib/pricing/grid-server"
 
 /**
  * POST /api/subscriptions/activate
@@ -96,7 +97,7 @@ export async function POST(request: NextRequest) {
 
     const { data: targetProfile } = await admin
       .from("profiles")
-      .select("id, user_type, subscription_tier")
+      .select("id, user_type, subscription_tier, country")
       .eq("id", targetUserId)
       .maybeSingle()
 
@@ -123,6 +124,8 @@ export async function POST(request: NextRequest) {
       updated_at: now,
     }
     if (planRow?.id) profilePatch.pricing_plan_id = planRow.id
+    // Offre sur devis (Fédération, grille v2) : attribuable ici seulement, par un admin actif (gate ci-dessus).
+    const quoteOnly = await isQuoteOnlyPlan(admin, planName, targetProfile.country)
     const { error: updErr } = await admin
       .from("profiles")
       .update(profilePatch)
@@ -143,6 +146,7 @@ export async function POST(request: NextRequest) {
         tier,
         request_id: requestId || null,
         pricing_plan_id: planRow?.id ?? null,
+        quote_only: quoteOnly,
       },
     })
     if (auditError) {
