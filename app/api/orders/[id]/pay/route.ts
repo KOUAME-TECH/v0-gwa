@@ -76,7 +76,8 @@ export async function POST(request: NextRequest, context: Ctx) {
       return NextResponse.json({ error: "Déjà payée" }, { status: 400 });
 
     const body = await request.json().catch(() => ({}));
-    const { data: buyerProfile } = await supabase
+    // 087 : phone/email hors liste blanche → lecture service_role de la ligne de l'acheteur (id = session, vérifié ci-dessus).
+    const { data: buyerProfile } = await createAdminClient()
       .from("profiles")
       .select("phone, full_name, email")
       .eq("id", user.id)
