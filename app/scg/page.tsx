@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState, useCallback } from "react"
+import { scgBadgeLabel } from "@/lib/scg/badge-labels"
 import { clampScg, formatScg, SCG_MAX } from "@/lib/scg/scale"
 import { useRouter } from "next/navigation"
 import { createClient } from "@/lib/supabase/client"
@@ -33,17 +34,6 @@ export default function ScgPage() {
   const [notice, setNotice] = useState<string | null>(null)
   const [nextAllowedAt, setNextAllowedAt] = useState<number | null>(null)
 
-  const badgeLabelFor = (badge: string) => {
-    const map: Record<string, string> = {
-      excellence: "Excellence",
-      confirme: "Confirmé",
-      actif: "Actif",
-      debutant: "Débutant",
-      insuffisant: "Insuffisant",
-    }
-    return map[badge] ?? "Insuffisant"
-  }
-
   const loadData = useCallback(async () => {
     const {
       data: { user },
@@ -75,7 +65,7 @@ export default function ScgPage() {
         user_id: user.id,
         score_total: latest.score_total,
         badge: latest.badge,
-        badge_label: badgeLabelFor(latest.badge),
+        badge_label: scgBadgeLabel(latest.badge),
         dimensions: dims,
         recommandation: latest.recommandation ?? "",
         bancable: latest.bancable,
