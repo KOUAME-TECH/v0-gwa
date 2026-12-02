@@ -5,6 +5,7 @@ import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { platformPricingFromRows } from "@/lib/pricing/margin-simulator"
 import { loadGridParams } from "@/lib/pricing/grid-server"
+import { switchThresholdsFor } from "@/lib/pricing/grid"
 
 /** Réglages plateforme lus par gwa_quote_pricing (lecture seule ici). */
 const PLATFORM_PRICING_KEYS = [
@@ -73,11 +74,13 @@ export async function GET() {
         { status: 503 },
       )
     }
+    const planRows = plans.data ?? []
     return NextResponse.json({
-      plans: plans.data ?? [],
+      plans: planRows,
       settings: settings.data,
       audit: audit.data ?? [],
       platform: { ...platformPricingFromRows(platformRows.data), ...(grid ? { grid } : {}) },
+      switch_thresholds: switchThresholdsFor(planRows, grid),
       param_audit: paramAudit?.error ? [] : (paramAudit?.data ?? []),
     })
   } catch (err) {

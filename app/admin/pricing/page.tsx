@@ -8,6 +8,7 @@ import type { PricingPlanInput, PricingTarget } from "@/lib/pricing/quote"
 import { MarginSimulatorTables } from "@/components/admin/margin-simulator-tables"
 import { GridV2Simulator } from "@/components/admin/grid-v2-simulator"
 import type { PlatformPricing } from "@/lib/pricing/margin-simulator"
+import type { SwitchThresholdView } from "@/lib/pricing/grid"
 
 type Plan = PricingPlanInput & {
   id: string
@@ -54,12 +55,23 @@ function money(n: number) {
   return new Intl.NumberFormat("fr-FR").format(Math.round(n))
 }
 
+function planCode(plan: Plan) {
+  return String(plan.code || plan.name)
+}
+
+function formatSwitchDate(iso: string | null) {
+  if (!iso) return ""
+  return new Intl.DateTimeFormat("fr-FR", { timeZone: "Africa/Abidjan", dateStyle: "short", timeStyle: "short" }).format(new Date(iso))
+}
+
 function PlanEditor({
   plan,
   onSaved,
+  switchThresholds,
 }: {
   plan: Plan
   onSaved: () => void
+  switchThresholds: SwitchThresholdView | null
 }) {
   const [draft, setDraft] = useState(plan)
   const [busy, setBusy] = useState(false)
@@ -126,7 +138,7 @@ function PlanEditor({
         <Field label="Seuil franchise" value={draft.franchise_threshold} onChange={(value) => setDraft({ ...draft, franchise_threshold: Number(value) || 0 })} />
         <Field label="Plafond franchise" value={draft.franchise_cap} onChange={(value) => setDraft({ ...draft, franchise_cap: Number(value) || 0 })} />
         <Field
-          label="Seuil de bascule (vide = aucun)"
+          label="Seuil de bascule catalogué (pricing_plans, vide = aucun)"
           value={draft.switch_threshold ?? ""}
           onChange={(switch_threshold) =>
             setDraft({
@@ -136,6 +148,25 @@ function PlanEditor({
           }
         />
       </div>
+      {switchThresholds ? (
+        <p className="mt-2 text-xs text-[#4B5563]">
+          En vigueur{switchThresholds.effective.source === "grid" && switchThresholds.effective.label
+            ? ` (${switchThresholds.effective.label}${switchThresholds.effective.effective_from ? `, depuis le ${formatSwitchDate(switchThresholds.effective.effective_from)}` : ""})`
+            : " (pricing_plans)"}{" "}
+          : {switchThresholds.effective.thresholds[planCode(plan)] == null
+            ? "aucun"
+            : `${money(switchThresholds.effective.thresholds[planCode(plan)] as number)} F`}
+          {switchThresholds.scheduled
+            ? ` · Programmé${switchThresholds.scheduled.label ? ` (${switchThresholds.scheduled.label}` : " ("}${
+                switchThresholds.scheduled.effective_from ? `, au ${formatSwitchDate(switchThresholds.scheduled.effective_from)}` : ""
+              }) : ${
+                switchThresholds.scheduled.thresholds[planCode(plan)] == null
+                  ? "aucun"
+                  : `${money(switchThresholds.scheduled.thresholds[planCode(plan)] as number)} F`
+              }`
+            : ""}
+        </p>
+      ) : null}
       <Button className="mt-3" disabled={busy} onClick={save}>
         Enregistrer
       </Button>
@@ -174,6 +205,7 @@ export default function AdminPricingPage() {
   const [audit, setAudit] = useState<AuditRow[]>([])
   const [paramAudit, setParamAudit] = useState<ParamAuditRow[]>([])
   const [platform, setPlatform] = useState<PlatformPricing>(EMPTY_PLATFORM)
+  const [switchThresholds, setSwitchThresholds] = useState<SwitchThresholdView | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [basket, setBasket] = useState(100_000)
   const [error, setError] = useState("")
@@ -191,6 +223,7 @@ export default function AdminPricingPage() {
     setAudit(data.audit || [])
     setParamAudit(data.param_audit || [])
     if (data.platform) setPlatform(data.platform)
+    setSwitchThresholds(data.switch_thresholds ?? null)
     setLoaded(true)
   }, [])
 
@@ -236,7 +269,7 @@ export default function AdminPricingPage() {
         <section key={group.target} className="space-y-3">
           <h2 className="text-lg font-semibold">{group.title}</h2>
           {group.plans.map((plan) => (
-            <PlanEditor key={plan.id} plan={plan} onSaved={load} />
+            <PlanEditor key={plan.id} plan={plan} onSaved={load} switchThresholds={switchThresholds} />
           ))}
         </section>
       ))}

@@ -193,10 +193,105 @@ export function latestVersion(params: GridParams, countryCode: string): GridVers
   return params.versions.filter((v) => v.country_code === countryCode).sort((a, b) => b.version - a.version)[0] ?? null
 }
 
+/** Première version active datée dans le futur (valeur programmée, pas encore en vigueur). */
+export function scheduledVersion(params: GridParams, countryCode: string, at: Date = new Date()): GridVersion | null {
+  const t = at.getTime()
+  return (
+    params.versions
+      .filter((v) => v.country_code === countryCode && v.status === "active" && v.effective_from != null && Date.parse(v.effective_from) > t)
+      .sort((a, b) => Date.parse(a.effective_from as string) - Date.parse(b.effective_from as string))[0] ?? null
+  )
+}
+
+export type SwitchThresholdSnapshot = {
+  source: "grid" | "pricing_plans"
+  version: number | null
+  label: string | null
+  effective_from: string | null
+  thresholds: Record<string, number | null>
+}
+
+export type SwitchThresholdView = {
+  effective: SwitchThresholdSnapshot
+  scheduled: SwitchThresholdSnapshot | null
+}
+
+function thresholdsFromPlans(plans: { code?: string | null; name?: string | null; switch_threshold: number | null }[]): Record<string, number | null> {
+  return Object.fromEntries(plans.map((p) => [String(p.code || p.name || ""), p.switch_threshold ?? null]))
+}
+
+function thresholdsFromVersion(params: GridParams, version: GridVersion, fallback: Record<string, number | null>): Record<string, number | null> {
+  const out = { ...fallback }
+  for (const t of params.tiers.filter((t) => t.grid_version_id === version.id)) out[t.plan_code] = t.switch_threshold
+  return out
+}
+
+function snapshotFromVersion(params: GridParams, version: GridVersion, fallback: Record<string, number | null>): SwitchThresholdSnapshot {
+  return {
+    source: "grid",
+    version: version.version,
+    label: version.label,
+    effective_from: version.effective_from,
+    thresholds: thresholdsFromVersion(params, version, fallback),
+  }
+}
+
+/**
+ * Seuils de bascule en vigueur à l'instant t (même résolveur que les devis) et, s'il y en a une, valeur programmée.
+ * Sans version en vigueur : on lit pricing_plans (legacy / avant la date d'effet).
+ */
+export function switchThresholdsFor(
+  plans: { code?: string | null; name?: string | null; switch_threshold: number | null }[],
+  params: GridParams | null | undefined,
+  countryRaw?: unknown,
+  at: Date = new Date(),
+): SwitchThresholdView {
+  const fromPlans = thresholdsFromPlans(plans)
+  const country = params ? resolveCountry(countryRaw, params) : null
+  const inForce = country && params ? versionFor(params, country, { at }) : null
+  const scheduled = country && params ? scheduledVersion(params, country, at) : null
+  return {
+    effective: inForce && params
+      ? snapshotFromVersion(params, inForce, fromPlans)
+      : { source: "pricing_plans", version: null, label: null, effective_from: null, thresholds: fromPlans },
+    scheduled: scheduled && params ? snapshotFromVersion(params, scheduled, fromPlans) : null,
+  }
+}
+
+/**
+ * Overlay utilisé par evaluatePlanSwitch : en mode grid, uniquement la version déjà en vigueur.
+ * Avant la date d'effet, on reste sur pricing_plans (250 000 / 1 000 000).
+ */
+export function switchFromEffectiveGrid(
+  loaded: { code?: string | null; name: string; switch_threshold: number | null; next_plan_id: string | null },
+  mode: string,
+  params: GridParams | null | undefined,
+  countryRaw?: unknown,
+  at?: Date,
+): { switch_threshold: number | null; nextCode: string | null; nextId: string | null; source: "grid" | "pricing_plans" } {
+  if (mode === "grid") {
+    const ctx = gridContext(params, loaded.code || loaded.name, countryRaw, { at })
+    if (ctx) {
+      return {
+        switch_threshold: ctx.tier.switch_threshold,
+        nextCode: ctx.tier.switch_to_plan_code,
+        nextId: null,
+        source: "grid",
+      }
+    }
+  }
+  return {
+    switch_threshold: loaded.switch_threshold,
+    nextCode: null,
+    nextId: loaded.next_plan_id,
+    source: "pricing_plans",
+  }
+}
+
 /**
  * Seuil de bascule mensuel (GMV vendue dans le mois) : écart d'abonnement ÷ écart de taux de l'offre.
- * Source unique de la v2 : pricing_grid_tiers.switch_threshold (vérifié égal au calcul).
- * pricing_plans.switch_threshold en est dérivé à l'activation, pas l'inverse.
+ * Source unique de la v2 en vigueur : pricing_grid_tiers.switch_threshold (vérifié égal au calcul).
+ * pricing_plans.switch_threshold en est dérivé seulement quand la date d'effet est déjà atteinte.
  * null si non calculable (offre sur devis, taux non décroissant).
  */
 export function switchVolume(from: GridTier, to: GridTier): number | null {

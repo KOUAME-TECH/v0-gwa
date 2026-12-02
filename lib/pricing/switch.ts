@@ -1,7 +1,7 @@
 import "server-only"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { subscriptionTierForPlan } from "@/lib/pricing/quote"
-import { gridContext } from "@/lib/pricing/grid"
+import { gridContext, switchFromEffectiveGrid } from "@/lib/pricing/grid"
 import { loadGridParams, readSurplusMode } from "@/lib/pricing/grid-server"
 
 type PlanRow = {
@@ -51,7 +51,7 @@ export type SwitchStatus = {
   period: string
 }
 
-export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus> {
+export async function evaluatePlanSwitch(sellerId: string, at?: Date): Promise<SwitchStatus> {
   const admin = createAdminClient()
   const period = abidjanPeriod()
   const empty: SwitchStatus = {
@@ -79,20 +79,18 @@ export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus
   if (!loaded) return empty
   let current: PlanRow = loaded
 
-  // Grille v2 (mode grid) : seuil et palier de bascule viennent de la grille (source unique de la v2).
-  // À l'activation, pricing_plans.switch_threshold est dérivé de cette grille (300 000 / 1 200 000) ;
-  // en legacy, on lit encore pricing_plans (valeurs prod : 250 000 / 1 000 000). Jamais de bascule
-  // automatique vers une offre sur devis (Fédération).
-  let nextFilter: { column: "id" | "code"; value: string } | null = loaded.next_plan_id
-    ? { column: "id", value: loaded.next_plan_id }
-    : null
-  if ((await readSurplusMode(admin)) === "grid") {
-    const ctx = gridContext(await loadGridParams(admin), loaded.code || loaded.name, profile.country)
-    if (ctx) {
-      current = { ...loaded, switch_threshold: ctx.tier.switch_threshold }
-      nextFilter = ctx.tier.switch_to_plan_code ? { column: "code", value: ctx.tier.switch_to_plan_code } : null
-    }
-  }
+  // Mode grid : seuil et palier viennent de la version en vigueur à maintenant (même résolveur que les devis).
+  // Avant la date d'effet, aucune version en vigueur → pricing_plans (250 000 / 1 000 000). Jamais de
+  // bascule automatique vers une offre sur devis (Fédération).
+  const mode = await readSurplusMode(admin)
+  const grid = mode === "grid" ? await loadGridParams(admin) : null
+  const overlay = switchFromEffectiveGrid(loaded, mode, grid, profile.country, at)
+  current = { ...loaded, switch_threshold: overlay.switch_threshold }
+  const nextFilter: { column: "id" | "code"; value: string } | null = overlay.nextCode
+    ? { column: "code", value: overlay.nextCode }
+    : overlay.nextId
+      ? { column: "id", value: overlay.nextId }
+      : null
 
   const volume = await monthlyDeliveredVolume(sellerId, period)
   const base: SwitchStatus = {
@@ -111,8 +109,8 @@ export async function evaluatePlanSwitch(sellerId: string): Promise<SwitchStatus
     .eq(nextFilter.column, nextFilter.value)
     .maybeSingle()
   if (!next?.is_active || next.target !== current.target) return base
-  if ((await readSurplusMode(admin)) === "grid") {
-    const nextCtx = gridContext(await loadGridParams(admin), next.code || next.name, profile.country)
+  if (mode === "grid") {
+    const nextCtx = gridContext(grid, next.code || next.name, profile.country, { at })
     if (nextCtx?.tier.quote_only) return base
   }
 
