@@ -8,6 +8,7 @@ import { useI18n } from "@/components/i18n/i18n-provider"
 import { LanguageSwitcher } from "@/components/i18n/language-switcher"
 import type { MessageKey } from "@/lib/i18n/dictionaries"
 
+// Score SCG de 0 à 1000 : les textes (aide.a3, aide.a4) sont dans lib/i18n/dictionaries.ts.
 const FAQ: { q: MessageKey; a: MessageKey }[] = [
   { q: "aide.q1", a: "aide.a1" },
   { q: "aide.q2", a: "aide.a2" },

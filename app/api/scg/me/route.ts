@@ -14,13 +14,13 @@ export async function GET(request: Request) {
       data: { user },
     } = await session.auth.getUser()
     if (!user) {
-      return NextResponse.json({ error: "Non authentifié" }, { status: 401, headers: { "Cache-Control": "private, no-store" } })
+      return NextResponse.json({ error: "Non authentifié" }, { status: 401, headers: { "Cache-Control": "no-store" } })
     }
     const res = await getScgProfile(request, { params: Promise.resolve({ profileId: user.id }) })
-    res.headers.set("Cache-Control", "private, no-store")
+    res.headers.set("Cache-Control", "no-store")
     return res
   } catch (err) {
     console.error("[scg/me]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: { "Cache-Control": "private, no-store" } })
+    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: { "Cache-Control": "no-store" } })
   }
 }
