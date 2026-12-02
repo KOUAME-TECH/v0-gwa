@@ -178,7 +178,7 @@ describe("onesignal_player_id — garanties statiques", () => {
 describe("autres colonnes de profiles hors liste blanche — lectures de la session membre converties", () => {
   const own: [string, RegExp][] = [
     ["app/api/yelly/escalate/route.ts", /createAdminClient\(\)\s*\n?\s*\.from\("profiles"\)\s*\n?\s*\.select\("full_name, email"\)/],
-    ["app/api/subscriptions/request/route.ts", /createAdminClient\(\)\s*\n?\s*\.from\("profiles"\)\s*\n?\s*\.select\("subscription_tier, user_type, full_name, phone"\)/],
+    ["app/api/subscriptions/request/route.ts", /createAdminClient\(\)\s*\n?\s*\.from\("profiles"\)\s*\n?\s*\.select\("subscription_tier, user_type, full_name, phone(, country)?"\)/],
     ["app/api/auth/link-email/route.ts", /createAdminClient\(\)\s*\n?\s*\.from\("profiles"\)\s*\n?\s*\.select\("phone, email, linked_email/],
     ["app/api/orders/[id]/pay/route.ts", /createAdminClient\(\)\s*\n?\s*\.from\("profiles"\)\s*\n?\s*\.select\("phone, full_name, email"\)/],
   ]
