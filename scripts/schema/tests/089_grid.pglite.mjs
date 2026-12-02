@@ -73,6 +73,10 @@ const same = (a, b) => Object.keys(a).filter((k) => a[k] !== b[k])
 const setting = async (k) => (await db.query(`select value::text v from public.platform_settings where key='${k}'`)).rows.map((r) => r.v)
 const setMode = (v) => db.exec(`update public.platform_settings set value='${v}'::jsonb where key='franchise_surplus_mode'`)
 const audits = async () => (await db.query(`select count(*)::int n from public.pricing_param_audit`)).rows[0].n
+const planSwitches = async () => (await db.query(`select code, switch_threshold sw from public.pricing_plans where code in ('FREE','STARTER','COOP_START') order by code`)).rows
+const PROD_SWITCH = [{ code: "COOP_START", sw: 1000000 }, { code: "FREE", sw: 250000 }, { code: "STARTER", sw: 500000 }]
+const V2_SWITCH = [{ code: "COOP_START", sw: 1200000 }, { code: "FREE", sw: 300000 }, { code: "STARTER", sw: 500000 }]
+
 
 // 0. Définition prod (077 + 088) chargée
 const prodMeta = await meta()
@@ -100,6 +104,7 @@ for (const v of ['"GRID"', '"grid "', "true", "null", '"autre"', "{}"]) {
 await setMode('"legacy"')
 await db.exec(UP)
 eq("089 rejouée : idempotente, devis identiques (1 version, 6 paliers)", [same(baseline, await grid()), (await db.query(`select count(*)::int n from public.pricing_grid_tiers`)).rows[0].n, (await db.query(`select count(*)::int n from public.pricing_grid_versions`)).rows[0].n], [[], 6, 1])
+eq("089 : pricing_plans.switch_threshold inchangés (prod : 250 000 / 500 000 / 1 000 000)", await planSwitches(), PROD_SWITCH)
 
 // 2. Paramètres : copie exacte de pricing_plans (seuils de franchise prod sans arrondi), surplus de la décision
 const tiers = (await db.query(`select t.plan_code, t.rank, t.monthly_fee, t.base_rate::text r, t.franchise_threshold thr, t.surplus_rate::text s, t.switch_to_plan_code nx, t.switch_threshold sw, t.quote_only qo,
@@ -158,12 +163,15 @@ const ACT_FUTURE = ACT.replace("set_config('gwa.grid_effective_from', '', TRUE)"
 if (ACT_FUTURE === ACT) ko("paramètre de date d'effet introuvable dans le script d'activation")
 const nAct = await audits()
 await db.exec(ACT_FUTURE)
-eq("activation avec date d'effet future : v2 active datée, mode grid, journalisée (version + mode)", [await setting("franchise_surplus_mode"), (await db.query(`select status, effective_from::text e from public.pricing_grid_versions where version = 2`)).rows[0], (await audits()) - nAct], [['"grid"'], { status: "active", e: "2099-01-01 00:00:00+00" }, 2])
+eq("activation avec date d'effet future : v2 active datée, mode grid, journalisée (version + mode + 2 seuils)", [await setting("franchise_surplus_mode"), (await db.query(`select status, effective_from::text e from public.pricing_grid_versions where version = 2`)).rows[0], (await audits()) - nAct], [['"grid"'], { status: "active", e: "2099-01-01 00:00:00+00" }, 4])
+eq("activation : pricing_plans.switch_threshold dérivé de la grille (300 000 / 500 000 / 1 200 000)", await planSwitches(), V2_SWITCH)
 eq("AVANT la date d'effet : devis identiques à la prod (octet près)", same(baseline, await grid()), [])
 await db.exec(ACT_RB)
+eq("rollback d'activation : seuils de bascule prod restaurés (250 000 / 500 000 / 1 000 000)", await planSwitches(), PROD_SWITCH)
 await db.exec(`update public.pricing_grid_versions set effective_from = now() - interval '1 second' where version = 2`)
 await db.exec(ACT)
 eq("réactivation après rollback : version déjà active, date d'effet conservée (passée)", (await db.query(`select status, effective_from < now() p from public.pricing_grid_versions where version = 2`)).rows[0], { status: "active", p: true })
+eq("réactivation : pricing_plans ré-aligné sur la grille v2", await planSwitches(), V2_SWITCH)
 const active = await grid()
 const planDefs = { 1: [0.09, 133000, 0.08], 2: [0.08, 312000, 0.07], 3: [0.07, 642000, 0.06], 4: [0.07, 500000, 0.06], 5: [0.06, 1000000, 0.05], 6: [0.05, null, 0.05] }
 const roundRate = (amount, rate) => Math.floor((amount * Math.round(rate * 1e6) + 500000) / 1e6)
@@ -221,12 +229,14 @@ await db.exec(`delete from public.pricing_grid_versions where version = 3`)
 const mAct = await meta()
 eq("activation : fonction et droits non touchés", [mAct.md5, mAct.acl], [m1.md5, m1.acl])
 
-// 7. Rollback d'activation (une ligne) puis refus hors état
+// 7. Rollback d'activation (mode + restauration des seuils prod) puis refus hors état
 await db.exec(ACT_RB)
 eq("rollback d'activation : mode = legacy, devis identiques à la référence prod", [await setting("franchise_surplus_mode"), same(baseline, await grid())], [['"legacy"'], []])
+eq("rollback d'activation : seuils de bascule = valeurs prod exactes (250 000 / 500 000 / 1 000 000)", await planSwitches(), PROD_SWITCH)
 eq("rollback d'activation rejoué hors état : refusé", await refuses(ACT_RB), true)
+eq("refus hors état : seuils de bascule toujours ceux de la prod", await planSwitches(), PROD_SWITCH)
 await db.exec(`update public.pricing_grid_tiers set switch_threshold = 250000 where plan_code = 'FREE'`)
-eq("activation refusée si la grille ne passe pas le contrôle (bascule ≠ abonnement / écart de taux)", [await refuses(ACT), await setting("franchise_surplus_mode")], [true, ['"legacy"']])
+eq("activation refusée si la grille ne passe pas le contrôle (bascule ≠ abonnement / écart de taux)", [await refuses(ACT), await setting("franchise_surplus_mode"), await planSwitches()], [true, ['"legacy"'], PROD_SWITCH])
 await db.exec(`update public.pricing_grid_tiers set switch_threshold = 300000 where plan_code = 'FREE'`)
 
 // 8. Rollback 089 : refusé en grid ; sinon définition prod exacte, journal conservé
