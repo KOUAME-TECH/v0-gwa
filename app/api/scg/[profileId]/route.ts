@@ -22,7 +22,16 @@ const BADGE_LABELS: Record<string, string> = {
   cooperative_elite: "Coop. élite",
 }
 
-export async function GET(_request: Request, { params }: RouteParams) {
+/** Score personnel : jamais en cache partagé, quel que soit le statut. */
+const NO_STORE = "private, no-store"
+
+export async function GET(request: Request, ctx: RouteParams) {
+  const res = await handleGet(request, ctx)
+  res.headers.set("Cache-Control", NO_STORE)
+  return res
+}
+
+async function handleGet(_request: Request, { params }: RouteParams) {
   try {
     const { profileId } = await params
 

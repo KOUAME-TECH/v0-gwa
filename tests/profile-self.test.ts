@@ -69,6 +69,33 @@ describe("loadOwnProfile", () => {
     })
     expect(loaded.profile).not.toHaveProperty("phone")
     expect(loaded.profile).not.toHaveProperty("email")
+    expect(loaded.scg).toBeNull()
+  })
+
+  it("expose le SCG depuis profile_self, sans le copier dans le profil affiché", async () => {
+    const { supabase, from } = mockSupabase(
+      [
+        {
+          data: {
+            id: "user-1",
+            full_name: "Compte test",
+            scg_score: 137,
+            scg_badge: "insuffisant",
+            scg_bancable: false,
+            scg_calculated_at: "2026-12-02T09:52:00Z",
+            scg_criteria: { model: "5c-v1", character: 23, capacity: 4, capital: 0, collateral: 0, conditions: 46 },
+          },
+          error: null,
+        },
+      ],
+      null,
+    )
+    const loaded = await loadOwnProfile(supabase, user)
+    expect(from).not.toHaveBeenCalled()
+    expect(loaded.partial).toBe(false)
+    expect(loaded.scg?.score_total).toBe(137)
+    expect(loaded.scg?.dimensions?.character).toBe(23)
+    expect(toDisplayedProfile(loaded.profile)).not.toHaveProperty("scg_score")
   })
 
   it("reste connecté avec l'identité auth si aucun profil n'est lisible", async () => {

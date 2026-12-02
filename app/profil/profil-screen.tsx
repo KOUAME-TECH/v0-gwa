@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { createClient } from "@/lib/supabase/client"
 import type { DisplayedProfile } from "@/lib/profile/self"
+import { isScgCalculated, parseOwnScgPayload, type OwnScgScore } from "@/lib/scg/own-score"
 import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -78,9 +79,12 @@ const ORDER_STATUS_LABELS: Record<string, string> = {
 export default function ProfilScreen({
   profile,
   partial,
+  initialScg = null,
 }: {
   profile: DisplayedProfile
   partial: boolean
+  /** Score déjà lu côté serveur via profile_self() — affiché au premier rendu. */
+  initialScg?: OwnScgScore | null
 }) {
   const router = useRouter()
   const [stats, setStats] = useState({ products: 0, orders: 0, favorites: 0 })
@@ -89,8 +93,8 @@ export default function ProfilScreen({
   const [isLoggingOut, setIsLoggingOut] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
   const [adminRoleLabel, setAdminRoleLabel] = useState<string | null>(null)
-  const [scgScore, setScgScore] = useState<number | null>(null)
-  const [scgDims, setScgDims] = useState<SCGDimensions | null>(null)
+  const [scgScore, setScgScore] = useState<number | null>(isScgCalculated(initialScg) ? initialScg!.score_total : null)
+  const [scgDims, setScgDims] = useState<SCGDimensions | null>(isScgCalculated(initialScg) ? initialScg!.dimensions : null)
   const [scgError, setScgError] = useState(false)
   const [scgReload, setScgReload] = useState(0)
   const [statsError, setStatsError] = useState(false)
@@ -177,19 +181,26 @@ export default function ProfilScreen({
       try {
         const res = await fetch("/api/scg/me", { cache: "no-store" })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const body = (await res.json()) as {
-          score?: { score_total?: number | null; calculated_at?: string | null; dimensions?: SCGDimensions | null }
-        }
+        const body: unknown = await res.json()
         if (!mounted) return
-        const score = body.score
-        // Jamais calculé : pas de date de calcul → « Pas encore calculé ».
-        const calculated = !!score?.calculated_at && typeof score.score_total === "number"
-        setScgScore(calculated ? (score!.score_total as number) : null)
-        setScgDims(calculated ? (score!.dimensions ?? null) : null)
+        const parsed = parseOwnScgPayload(body)
+        if (parsed && isScgCalculated(parsed)) {
+          setScgScore(parsed.score_total)
+          setScgDims(parsed.dimensions)
+          setScgError(false)
+          return
+        }
+        // Réponse 200 sans score, ou profil jamais calculé (0 sans date) : « Pas encore calculé »,
+        // jamais « 0 / 1000 ». On garde le score serveur seulement s'il est réellement calculé.
+        if (!isScgCalculated(initialScg)) {
+          setScgScore(null)
+          setScgDims(null)
+        }
         setScgError(false)
       } catch (err) {
         console.error("[profil] lecture du score", err)
-        if (mounted) setScgError(true)
+        // Ne pas effacer un score déjà affiché (rendu serveur).
+        if (mounted && initialScg == null) setScgError(true)
       }
     }
 
@@ -198,7 +209,7 @@ export default function ProfilScreen({
     return () => {
       mounted = false
     }
-  }, [profile.id, scgReload])
+  }, [profile.id, scgReload, initialScg])
 
   const handleLogout = async () => {
     if (isLoggingOut) return

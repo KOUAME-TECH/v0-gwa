@@ -94,7 +94,7 @@ describe("échelle SCG 0 à 1000 (directive de Yao)", () => {
     expect(profil).toMatch(/aria-valuemax=\{SCG_MAX\}/)
     expect(profil).not.toMatch(/\}\/100 ·/)
     expect(readFileSync("components/scg/scg-display.tsx", "utf8")).toMatch(/\/ \{SCG_MAX\}/)
-    expect(readFileSync("app/affacturage/page.tsx", "utf8")).toMatch(/formatScg\(profile\?\.scg_score\)/)
+    expect(readFileSync("app/affacturage/affacturage-screen.tsx", "utf8")).toMatch(/formatScg\(profile\?\.scg_score\)/)
     expect(readFileSync("lib/i18n/dictionaries.ts", "utf8")).toMatch(/0 à 1000/)
     expect(readFileSync("app/conditions/page.tsx", "utf8")).toMatch(/0 à 1000/)
     expect(YELLY_SYSTEM_PROMPT).toMatch(/0 à 1000/)

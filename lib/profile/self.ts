@@ -3,6 +3,7 @@ import {
   isTransientNetworkError,
   TRANSIENT_AUTH_RETRY_LIMIT,
 } from "@/lib/auth/session-state"
+import { ownScgFromProfileSelfRow, type OwnScgScore } from "@/lib/scg/own-score"
 
 /**
  * Colonnes lisibles par `authenticated` sans GRANT sur le PII.
@@ -40,6 +41,8 @@ export type LoadedOwnProfile = {
   profile: OwnProfile
   /** true si la ligne complète (profile_self) n'a pas pu être lue. */
   partial: boolean
+  /** Score lu sur la ligne profile_self (scg_*). Absent sur le repli liste blanche. */
+  scg: OwnScgScore | null
 }
 
 function text(value: unknown): string | null {
@@ -114,7 +117,7 @@ export async function loadOwnProfile(
   }
   const rpcRow = rpc.error ? null : asRow(rpc.data)
   if (rpcRow) {
-    return { profile: profileFromRow(rpcRow, user), partial: false }
+    return { profile: profileFromRow(rpcRow, user), partial: false, scg: ownScgFromProfileSelfRow(rpcRow) }
   }
 
   const fallback = await supabase
@@ -127,8 +130,9 @@ export async function loadOwnProfile(
     return {
       profile: profileFromRow(fallback.data as Record<string, unknown>, user),
       partial: true,
+      scg: null,
     }
   }
 
-  return { profile: profileFromAuthUser(user), partial: true }
+  return { profile: profileFromAuthUser(user), partial: true, scg: null }
 }

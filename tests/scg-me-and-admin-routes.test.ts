@@ -40,10 +40,11 @@ describe("GET /api/scg/me", () => {
     state.calls = []
   })
 
-  it("anonyme → 401 sans score", async () => {
+  it("anonyme → 401 sans score, Cache-Control private, no-store", async () => {
     const { GET } = await import("@/app/api/scg/me/route")
     const res = await GET(new Request("http://x/api/scg/me"))
     expect(res.status).toBe(401)
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store")
     expect(JSON.stringify(await res.json())).not.toMatch(/score_total/)
   })
 
