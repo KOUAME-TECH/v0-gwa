@@ -17,14 +17,6 @@ import {
   hasLegalDocuments,
 } from "@/lib/cooperatives/validation-policy"
 
-/** Demandes d'affacturage : données personnelles et financières, jamais en cache partagé, quel que soit le statut. */
-function withNoStore<T extends Response>(res: T): T {
-  res.headers.set("Cache-Control", FACTORING_NO_STORE["Cache-Control"])
-  return res
-}
-// Réponse CSRF (403) : même en-tête. Le nom « csrf… » garde la forme « return csrf… » vérifiée par security-lot-c-csrf.
-const csrfNoStore = withNoStore
-
 /**
  * GET /api/factoring — demandes de l'utilisateur (ou toutes si admin)
  * POST /api/factoring — créer une demande (revue humaine) + snapshot SCG
@@ -40,16 +32,6 @@ function json(body: unknown, status = 200) {
 }
 
 export async function GET(request: NextRequest) {
-  return withNoStore(await handleGet(request))
-}
-
-export async function POST(request: NextRequest) {
-  const csrf = assertSameOrigin(request)
-  if (csrf) return csrfNoStore(csrf)
-  return withNoStore(await handlePost(request))
-}
-
-async function handleGet(request: NextRequest) {
   try {
     const { user, error } = await requireUser()
     if (!user) {
@@ -113,7 +95,10 @@ async function handleGet(request: NextRequest) {
   }
 }
 
-async function handlePost(request: NextRequest) {
+export async function POST(request: NextRequest) {
+  const csrf = assertSameOrigin(request)
+  if (csrf) return csrf
+
   try {
     if (!(await isFactoringEnabled())) return factoringDisabledResponse()
 
