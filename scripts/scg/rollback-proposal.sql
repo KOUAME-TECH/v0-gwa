@@ -1,0 +1,86 @@
+-- RÉVISION 02/12/2026 10:36 (Abidjan, UTC+0) :
+-- --apply ne doit toucher QUE les profils non exclus (pas de cooldown 5c-v1 < 24 h,
+-- pas is_suspended, pas acheteur sans vente). Le rollback se limite donc aux ids
+-- réellement écrits (fenêtre :t0–:t1 ET liste d'ids). Les profils sautés restent
+-- tels quels : ne pas les écraser « par rétablissement » s'ils n'étaient pas dans le run.
+--
+-- PROPOSITION UNIQUEMENT — NE PAS EXÉCUTER.
+-- Rollback d’un recalcul 5C. Écriture service_role uniquement.
+-- Go écrit de Yao requis. 087 : anon sans SELECT ; authenticated SELECT ses lignes ;
+-- INSERT/UPDATE/DELETE = service_role (grants 084 conservés après 087).
+--
+-- Pas de run_id en base. Fenêtre : :t0 / :t1 (timestamptz du run).
+-- scg_history a UNIQUE(profile_id, snapshot_date) : le run ÉCRASE le snapshot du jour.
+-- Il faut donc une capture AVANT le run.
+
+-- ── 0. Capture AVANT (à faire avant tout --apply) ──────────────────────────
+-- Créer des tables de sauvegarde (DDL = écriture : go Yao) OU exporter en JSON hors base.
+--
+-- CREATE TABLE IF NOT EXISTS public.scg_recalc_backup_scores AS
+--   TABLE public.scg_scores WITH NO DATA;
+-- ALTER TABLE public.scg_recalc_backup_scores ADD COLUMN IF NOT EXISTS backed_up_at timestamptz DEFAULT now();
+-- INSERT INTO public.scg_recalc_backup_scores
+--   SELECT s.*, now() FROM public.scg_scores s;
+--
+-- CREATE TABLE IF NOT EXISTS public.scg_recalc_backup_history AS
+--   TABLE public.scg_history WITH NO DATA;
+-- ALTER TABLE public.scg_recalc_backup_history ADD COLUMN IF NOT EXISTS backed_up_at timestamptz DEFAULT now();
+-- INSERT INTO public.scg_recalc_backup_history
+--   SELECT h.*, now() FROM public.scg_history h;
+--
+-- CREATE TABLE IF NOT EXISTS public.scg_recalc_backup_profiles AS
+--   SELECT id, scg_score, scg_badge, scg_bancable, scg_calculated_at, scg_criteria, now() AS backed_up_at
+--   FROM public.profiles;
+--
+-- Contrôle 087 (doit rester vrai avant et après) :
+--   0 grant SELECT anon sur scg_scores / scg_history ;
+--   0 colonne profiles.scg_* accordée à anon/authenticated ;
+--   service_role conserve INSERT/UPDATE/DELETE.
+
+-- ── 1. Retirer les lignes scg_scores ajoutées par le run ───────────────────
+-- DELETE FROM public.scg_scores
+--  WHERE created_at >= :t0 AND created_at < :t1
+--    AND model_version = '5c-v1';
+
+-- ── 2. Restaurer scg_history du jour (écrasé, pas inséré) ──────────────────
+-- Pour chaque profile_id touché :
+--   * s’il existait une ligne (profile_id, CURRENT_DATE) dans la backup
+--     → UPDATE ou INSERT ... ON CONFLICT DO UPDATE depuis la backup ;
+--   * sinon (pas de snapshot ce jour-là avant le run)
+--     → DELETE FROM public.scg_history WHERE profile_id = :id AND snapshot_date = :jour_du_run;
+-- Il n’y a pas de run_id : on ne peut pas « supprimer les lignes du run » autrement.
+
+-- ── 3. Remettre profiles.scg_* (086 : service_role seulement) ──────────────
+-- Depuis la dernière ligne scg_scores restante (v1 ou 5c-v1 antérieure),
+-- ou le défaut d’insert (score 0, badge 'debut', bancable false, calculated_at NULL)
+-- s’il ne reste aucune ligne.
+--
+-- UPDATE public.profiles p SET
+--   scg_score = coalesce(s.score_total, 0),
+--   scg_badge = coalesce(s.badge, 'debut'),
+--   scg_bancable = coalesce(s.bancable, false),
+--   scg_calculated_at = s.created_at,
+--   scg_criteria = CASE
+--     WHEN s.user_id IS NULL THEN '{"kyc": 0, "network": 0, "quality": 0, "reviews": 0, "activity": 0, "transactions": 0}'::jsonb
+--     ELSE jsonb_build_object('model', s.model_version, 'character', s.c_character, 'capacity', s.c_capacity, 'capital', s.c_capital, 'collateral', s.c_collateral, 'conditions', s.c_conditions)
+--   END
+-- FROM (SELECT id FROM public.profiles) x
+-- LEFT JOIN LATERAL (
+--   SELECT * FROM public.scg_scores s
+--    WHERE s.user_id = p.id
+--    ORDER BY s.created_at DESC
+--    LIMIT 1
+-- ) s ON true
+-- WHERE p.id IN (:ids_touches);
+
+-- Alternative plus simple si la backup profils a été prise :
+-- UPDATE public.profiles p SET
+--   scg_score = b.scg_score, scg_badge = b.scg_badge, scg_bancable = b.scg_bancable,
+--   scg_calculated_at = b.scg_calculated_at, scg_criteria = b.scg_criteria
+-- FROM public.scg_recalc_backup_profiles b
+-- WHERE p.id = b.id AND p.id IN (:ids_touches);
+
+-- ── 4. Post-contrôles lecture seule ────────────────────────────────────────
+-- * nombre de lignes scg_scores / scg_history = celui de la capture ;
+-- * profiles.scg_* = capture pour les ids touchés ;
+-- * droits 087 inchangés (grants / policies, pas les données).
