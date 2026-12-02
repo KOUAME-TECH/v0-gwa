@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import { Home, ShoppingBag, MessageCircle, User, Plus, Bell, Search, Store } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { shouldShowBottomNav } from "@/lib/navigation/shell-routes"
@@ -20,7 +20,7 @@ interface NavItem {
 }
 
 export function BottomNav() {
-  const pathname = usePathname()
+  const pathname = useShellPathname()
   const { t } = useI18n()
   const visible = shouldShowBottomNav(pathname)
   const scrollHidden = useHideOnScroll(visible)

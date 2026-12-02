@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react"
 import Link from "next/link"
-import { usePathname } from "next/navigation"
+import { useShellPathname } from "@/hooks/use-shell-pathname"
 import { Shield } from "lucide-react"
 import { createClient } from "@/lib/supabase/client"
 import { isDualIdentity } from "@/lib/auth/dual-identity"
@@ -12,7 +12,7 @@ import { isDualIdentity } from "@/lib/auth/dual-identity"
  * (surtout utile en double identité admin + compte métier).
  */
 export function AdminModeBanner() {
-  const pathname = usePathname() || "/"
+  const pathname = useShellPathname() || "/"
   const [show, setShow] = useState(false)
   const [dual, setDual] = useState(false)
 
