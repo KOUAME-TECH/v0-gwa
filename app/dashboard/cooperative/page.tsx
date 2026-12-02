@@ -137,11 +137,12 @@ export default function CooperativeDashboard() {
         return
       }
 
-      const { data: profileData } = await supabase
-        .from('profiles')
-        .select('id, coop_id, scg_score, scg_bancable')
-        .eq('id', authUser.id)
-        .single()
+      // profile_self() (SECURITY DEFINER) : scg_* n'est plus lisible directement avec la session du membre (087)
+      const { data: selfRows } = await supabase.rpc('profile_self')
+      const selfRow = Array.isArray(selfRows) ? selfRows[0] : selfRows
+      const profileData = selfRow
+        ? { id: selfRow.id, coop_id: selfRow.coop_id, scg_score: selfRow.scg_score, scg_bancable: selfRow.scg_bancable }
+        : null
       setProfile(profileData)
 
       // Résolution multi-gestion : membership d’abord (admin/manager/member), puis admin_id, puis coop_id
