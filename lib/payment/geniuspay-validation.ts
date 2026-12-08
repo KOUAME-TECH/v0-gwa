@@ -29,12 +29,16 @@ export function isGeniusPayPaymentForOrder(
   payment: GeniusPayPaymentDetails,
   order: { id: string; userId?: string; totalAmount: number; reference: string },
 ): boolean {
+  // Métadonnées optionnelles (le fournisseur peut les rejeter) mais vérifiées si présentes.
   return (
     payment.reference === order.reference &&
     payment.currency === "XOF" &&
     payment.amount === order.totalAmount &&
-    String(payment.metadata.order_id ?? "") === order.id &&
-    (!order.userId || String(payment.metadata.user_id ?? "") === order.userId)
+    (payment.metadata.order_id == null ||
+      String(payment.metadata.order_id) === order.id) &&
+    (!order.userId ||
+      payment.metadata.user_id == null ||
+      String(payment.metadata.user_id) === order.userId)
   )
 }
 

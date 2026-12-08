@@ -12,7 +12,6 @@ import {
   parseGeniusPayPayment,
   type GeniusPayPayment,
 } from "@/lib/payment/geniuspay-validation"
-import { payInLedgerLines, recordLedgerLines } from "@/lib/features/payments/ledger"
 
 export type GeniusPayWebhookResult = {
   status: number
@@ -177,11 +176,8 @@ export async function handleGeniusPayWebhook(
     return { status: 422, body: { error: "Commande illisible" } }
   }
 
-  // Déjà payé : accuser réception sans second GET ni seconde écriture.
-  if (order.payment_status === "paid") {
-    return { status: 200, body: { received: true, matched: true, idempotent: true } }
-  }
-
+  // Même une commande déjà payée est revérifiée : la RPC répare un état partiel
+  // (escrow ou écriture comptable manquante) au lieu de l'ignorer.
   let fetched: Awaited<ReturnType<typeof getPayment>>
   try {
     fetched = await getPayment(reference, mode)
@@ -219,48 +215,30 @@ export async function handleGeniusPayWebhook(
     }
   }
 
-  const { data: paidRows, error: payErr } = await admin
-    .from("orders")
-    .update({
-      payment_status: "paid",
-      escrow_status: "held",
-      status: order.fulfillment_mode === "preorder" ? "paid_preorder" : "confirmed",
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", order.id)
-    .neq("payment_status", "paid")
-    .select("id")
-
-  if (payErr) {
-    console.error("[webhooks/geniuspay] order update", payErr.message.slice(0, 120))
-    return { status: 500, body: { error: "Le paiement n’a pas pu être enregistré." } }
-  }
-  if (!paidRows?.length) {
-    return { status: 200, body: { received: true, matched: true, idempotent: true } }
-  }
-
-  await admin
-    .from("escrow_transactions")
-    .update({ status: "held", paid_at: new Date().toISOString() })
-    .eq("order_id", order.id)
-
-  await admin.from("order_audit_log").insert({
-    order_id: order.id,
-    performed_by: null,
-    action: "geniuspay_webhook_paid",
-    new_value: "held",
-    notes: `reference=${reference}`,
-  })
-
-  const ledger = await recordLedgerLines(
-    admin as never,
-    payInLedgerLines({
-      transactionId: order.id,
-      totalPaid: Number(order.total_amount) || 0,
-      currency: order.currency || "XOF",
-    }),
+  // Règlement atomique : commande + séquestre + écriture pay-in dans une
+  // seule transaction PostgreSQL. Échec → 503 pour rediffusion, jamais d'état partiel.
+  const { data: settlement, error: settlementError } = await admin.rpc(
+    "gwa_settle_geniuspay_payment",
+    { p_order_id: order.id, p_reference: reference },
   )
-  if (!ledger.ok) console.error("[webhooks/geniuspay] ledger", ledger.error)
+  if (settlementError) {
+    console.error("[webhooks/geniuspay] settlement", settlementError.message.slice(0, 120))
+    return unavailable("GENIUSPAY_SETTLEMENT_PENDING")
+  }
+  const result = asRecord(settlement)
+  if (!result || result.ok !== true) {
+    console.error("[webhooks/geniuspay] invalid settlement response")
+    return unavailable("GENIUSPAY_SETTLEMENT_PENDING")
+  }
 
-  return { status: 200, body: { received: true, matched: true, verified: true } }
+  return {
+    status: 200,
+    body: {
+      received: true,
+      matched: true,
+      verified: true,
+      repaired: result.repaired === true,
+      idempotent: result.already_paid === true,
+    },
+  }
 }

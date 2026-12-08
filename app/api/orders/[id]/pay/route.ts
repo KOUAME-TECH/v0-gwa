@@ -10,6 +10,11 @@ import {
   getGeniusPayPayment,
   isGeniusPayConfigured,
 } from "@/lib/payment/geniuspay";
+import {
+  isGeniusPayPaymentForOrder,
+  isGeniusPaySuccessStatus,
+  parseGeniusPayPayment,
+} from "@/lib/payment/geniuspay-validation";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -98,24 +103,75 @@ export async function POST(request: NextRequest, context: Ctx) {
     if (await isGeniusPayConfigured()) {
       // Idempotence : si un checkout GeniusPay est déjà en cours, ne pas en recréer.
       if (
-        order.payment_status === "pending" &&
+        ["pending", "processing", "failed"].includes(order.payment_status) &&
         order.payment_method === "geniuspay" &&
         order.payment_reference
       ) {
         const existing = await getGeniusPayPayment(String(order.payment_reference))
-        const existingUrl =
-          existing.ok
-            ? existing.data.payment_url || existing.data.checkout_url
-            : null
-        if (existingUrl) {
-          return NextResponse.json({
-            status: "redirect_required",
+        if (!existing.ok || !existing.data) {
+          return NextResponse.json(
+            { error: "Statut du paiement précédent indisponible. Aucune nouvelle tentative n’a été créée.", code: "PAYMENT_STATUS_UNAVAILABLE" },
+            { status: 503 },
+          )
+        }
+        const existingPayment = parseGeniusPayPayment(existing.data)
+        if (
+          !existingPayment ||
+          !isGeniusPayPaymentForOrder(existingPayment, {
+            id,
+            userId: user.id,
+            totalAmount: amount,
+            reference: String(order.payment_reference),
+          })
+        ) {
+          console.error("[api/orders/pay] existing GeniusPay payment mismatch", {
+            orderId: id,
             reference: order.payment_reference,
-            payment_url: existingUrl,
-            idempotent: true,
+          })
+          return NextResponse.json(
+            { error: "Le paiement précédent ne correspond pas à cette commande.", code: "PAYMENT_MISMATCH" },
+            { status: 422 },
+          )
+        }
+        if (isGeniusPaySuccessStatus(existingPayment.status)) {
+          const { data: settlement, error: settlementError } = await admin.rpc(
+            "gwa_settle_geniuspay_payment",
+            { p_order_id: id, p_reference: String(order.payment_reference) },
+          )
+          if (settlementError || !settlement || typeof settlement !== "object" || settlement.ok !== true) {
+            console.error("[api/orders/pay] existing payment settlement", settlementError?.message || settlement)
+            return NextResponse.json(
+              { error: "Paiement confirmé par le prestataire, enregistrement à reprendre.", code: "SETTLEMENT_PENDING" },
+              { status: 503 },
+            )
+          }
+          return NextResponse.json({
+            status: "paid",
+            reference: order.payment_reference,
+            repaired: settlement.repaired === true,
           })
         }
-        // Référence orpheline / expirée → on laisse créer un nouveau checkout ci-dessous.
+        if (existingPayment.status === "pending") {
+          const existingUrl = existing.data.payment_url || existing.data.checkout_url
+          if (existingUrl) {
+            return NextResponse.json({
+              status: "redirect_required",
+              reference: order.payment_reference,
+              payment_url: existingUrl,
+              idempotent: true,
+            })
+          }
+          return NextResponse.json(
+            { error: "Le paiement est toujours en attente, mais le lien de reprise est indisponible.", code: "PAYMENT_URL_MISSING" },
+            { status: 503 },
+          )
+        }
+        if (existingPayment.status !== "failed" && existingPayment.status !== "cancelled") {
+          return NextResponse.json(
+            { error: "Statut de paiement non terminal. Aucune nouvelle tentative n’a été créée.", code: "PAYMENT_STATUS_UNRESOLVED" },
+            { status: 409 },
+          )
+        }
       }
 
       const payment = await createGeniusPayPayment({
@@ -152,9 +208,11 @@ export async function POST(request: NextRequest, context: Ctx) {
         .update({
           payment_reference: payment.reference,
           payment_method: "geniuspay",
+          payment_status: "processing",
           updated_at: new Date().toISOString(),
         })
         .eq("id", id)
+        .in("payment_status", ["pending", "failed", "processing"])
         .not("payment_status", "eq", "paid")
         .select("id");
       if (orderUpdateError) {

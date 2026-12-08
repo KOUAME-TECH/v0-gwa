@@ -5,13 +5,13 @@ const {
   getPayment,
   resolveGeniusPayWebhookSecret,
   getGeniusPayMode,
-  recordLedgerLines,
+  settleRpc,
   createAdminClient,
 } = vi.hoisted(() => ({
   getPayment: vi.fn(),
   resolveGeniusPayWebhookSecret: vi.fn(),
   getGeniusPayMode: vi.fn(),
-  recordLedgerLines: vi.fn(),
+  settleRpc: vi.fn(),
   createAdminClient: vi.fn(),
 }))
 
@@ -20,11 +20,6 @@ vi.mock("@/lib/payment/geniuspay", () => ({
   getGeniusPayPayment: getPayment,
   resolveGeniusPayWebhookSecret,
   getGeniusPayMode,
-}))
-
-vi.mock("@/lib/features/payments/ledger", () => ({
-  payInLedgerLines: (input: unknown) => input,
-  recordLedgerLines,
 }))
 
 vi.mock("@/lib/supabase/admin", () => ({
@@ -62,13 +57,7 @@ type OrderRow = {
 function mockAdmin(opts: {
   order: OrderRow | null
   lookupError?: { message: string } | null
-  updateRows?: { id: string }[]
-  updateError?: { message: string } | null
 }) {
-  const orderUpdate = vi.fn()
-  const escrowUpdate = vi.fn()
-  const auditInsert = vi.fn()
-
   createAdminClient.mockReturnValue({
     from(table: string) {
       if (table === "orders") {
@@ -85,46 +74,12 @@ function mockAdmin(opts: {
               },
             }
           },
-          update(payload: unknown) {
-            orderUpdate(payload)
-            return {
-              eq() {
-                return {
-                  neq() {
-                    return {
-                      select: async () => ({
-                        data: opts.updateError ? null : (opts.updateRows ?? [{ id: ORDER_ID }]),
-                        error: opts.updateError ?? null,
-                      }),
-                    }
-                  },
-                }
-              },
-            }
-          },
-        }
-      }
-      if (table === "escrow_transactions") {
-        return {
-          update(payload: unknown) {
-            escrowUpdate(payload)
-            return { eq: async () => ({ data: null, error: null }) }
-          },
-        }
-      }
-      if (table === "order_audit_log") {
-        return {
-          insert: async (payload: unknown) => {
-            auditInsert(payload)
-            return { data: null, error: null }
-          },
         }
       }
       throw new Error(`unexpected table ${table}`)
     },
+    rpc: settleRpc,
   })
-
-  return { orderUpdate, escrowUpdate, auditInsert }
 }
 
 const pendingOrder: OrderRow = {
@@ -147,17 +102,24 @@ const completedPayment = {
   metadata: { order_id: ORDER_ID },
 }
 
-describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
+function completedWebhookRaw() {
+  return JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
+}
+
+describe("handleGeniusPayWebhook — règlement atomique via RPC", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     resolveGeniusPayWebhookSecret.mockResolvedValue(SECRET)
     getGeniusPayMode.mockReturnValue("live")
-    recordLedgerLines.mockResolvedValue({ ok: true })
+    settleRpc.mockResolvedValue({
+      data: { ok: true, already_paid: false, repaired: false },
+      error: null,
+    })
   })
 
   it("rejette une signature HMAC invalide sans appeler GET", async () => {
     mockAdmin({ order: pendingOrder })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
+    const raw = completedWebhookRaw()
     const ts = String(Math.floor(Date.now() / 1000))
     const headers = new Headers({
       "x-webhook-signature": "deadbeef",
@@ -179,183 +141,161 @@ describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
     expect(getPayment).toHaveBeenCalledWith(REFERENCE, "live")
   })
 
-  it("renvoie 503 si le GET GeniusPay échoue, sans marquer payé", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+  it("renvoie 503 si le GET GeniusPay échoue, sans appeler la RPC", async () => {
+    mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({ ok: false, error: "GENIUSPAY_HTTP_500" })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(503)
     expect(result.body.code).toBe("GENIUSPAY_HTTP_500")
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("renvoie 503 si GeniusPay est injoignable", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+    mockAdmin({ order: pendingOrder })
     getPayment.mockRejectedValue(new Error("fetch failed"))
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(503)
     expect(result.body.code).toBe("GENIUSPAY_REQUEST_FAILED")
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("renvoie 422 si le montant GET ne correspond pas", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, amount: 999 },
-    })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, amount: 999 } })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(422)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("renvoie 422 si la devise GET ne correspond pas", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, currency: "EUR" },
-    })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, currency: "EUR" } })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(422)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("renvoie 422 si la référence GET ne correspond pas", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, reference: "OTHER-REF" },
-    })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, reference: "OTHER-REF" } })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(422)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("renvoie 422 si metadata.order_id est présent et différent", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+    mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({
       ok: true,
       data: { ...completedPayment, metadata: { order_id: "autre-commande" } },
     })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(422)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
   it("accepte un paiement sans order_id quand montant, devise et référence concordent", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, metadata: {} },
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, metadata: {} } })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
+    expect(result.status).toBe(200)
+    expect(result.body.verified).toBe(true)
+    expect(settleRpc).toHaveBeenCalledWith("gwa_settle_geniuspay_payment", {
+      p_order_id: ORDER_ID,
+      p_reference: REFERENCE,
     })
+  })
+
+  it("n'accepte que le statut GET completed (pending → ACK sans règlement)", async () => {
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, status: "pending" } })
     const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
     const result = await handleGeniusPayWebhook(raw, headersFor(raw))
     expect(result.status).toBe(200)
-    expect(result.body.verified).toBe(true)
-    expect(orderUpdate).toHaveBeenCalled()
-  })
-
-  it("n’accepte que le statut GET completed (pending → ACK sans paiement)", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, status: "pending" },
-    })
-    const raw = JSON.stringify({
-      reference: REFERENCE,
-      status: "completed",
-      amount: 500,
-    })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
-    expect(result.status).toBe(200)
     expect(result.body.pending).toBe(true)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
-  it("n’accepte plus success/paid sur le seul payload : le GET doit être completed", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
-    getPayment.mockResolvedValue({
-      ok: true,
-      data: { ...completedPayment, status: "success" },
-    })
+  it("n'accepte plus success/paid sur le seul payload : le GET doit être completed", async () => {
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: { ...completedPayment, status: "success" } })
     const raw = JSON.stringify({ reference: REFERENCE, status: "success", amount: 500 })
     const result = await handleGeniusPayWebhook(raw, headersFor(raw))
     expect(result.status).toBe(200)
     expect(result.body.pending).toBe(true)
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
-  it("marque payé selon le GET completed même si l’enveloppe dit pending", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+  it("règle via la RPC même si l'enveloppe dit pending (le GET fait foi)", async () => {
+    mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({ ok: true, data: completedPayment })
     const raw = JSON.stringify({ reference: REFERENCE, status: "pending", amount: 1 })
     const result = await handleGeniusPayWebhook(raw, headersFor(raw))
     expect(result.status).toBe(200)
     expect(result.body.verified).toBe(true)
-    expect(orderUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({ payment_status: "paid", escrow_status: "held", status: "confirmed" }),
-    )
+    expect(settleRpc).toHaveBeenCalledWith("gwa_settle_geniuspay_payment", {
+      p_order_id: ORDER_ID,
+      p_reference: REFERENCE,
+    })
   })
 
-  it("marque payé + ledger si le GET concordant est completed", async () => {
-    const { orderUpdate, escrowUpdate, auditInsert } = mockAdmin({ order: pendingOrder })
+  it("la RPC porte commande + séquestre + grand livre : aucune écriture applicative séparée", async () => {
+    mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({ ok: true, data: completedPayment })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(200)
     expect(result.body.verified).toBe(true)
-    expect(orderUpdate).toHaveBeenCalled()
-    expect(escrowUpdate).toHaveBeenCalled()
-    expect(auditInsert).toHaveBeenCalled()
-    expect(recordLedgerLines).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ transactionId: ORDER_ID, totalPaid: 500, currency: "XOF" }),
-    )
+    expect(result.body.repaired).toBe(false)
+    expect(settleRpc).toHaveBeenCalledTimes(1)
   })
 
-  it("accepte le franc XOF arrondi à l’initiation (500,4 → 500)", async () => {
-    const { orderUpdate } = mockAdmin({
-      order: { ...pendingOrder, total_amount: 500.4 },
-    })
+  it("accepte le franc XOF arrondi à l'initiation (500,4 → 500)", async () => {
+    mockAdmin({ order: { ...pendingOrder, total_amount: 500.4 } })
     getPayment.mockResolvedValue({ ok: true, data: completedPayment })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(200)
     expect(result.body.verified).toBe(true)
-    expect(orderUpdate).toHaveBeenCalled()
   })
 
-  it("est idempotent si la commande est déjà payée (pas de GET, pas de double écriture)", async () => {
-    const { orderUpdate } = mockAdmin({
-      order: { ...pendingOrder, payment_status: "paid" },
-    })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
-    expect(result.status).toBe(200)
-    expect(result.body.idempotent).toBe(true)
-    expect(getPayment).not.toHaveBeenCalled()
-    expect(orderUpdate).not.toHaveBeenCalled()
-    expect(recordLedgerLines).not.toHaveBeenCalled()
-  })
-
-  it("est idempotent si une course concurrente a déjà payé (update 0 ligne)", async () => {
-    const { escrowUpdate } = mockAdmin({ order: pendingOrder, updateRows: [] })
+  it("revérifie une commande déjà payée et laisse la RPC réparer un état partiel", async () => {
+    mockAdmin({ order: { ...pendingOrder, payment_status: "paid" } })
     getPayment.mockResolvedValue({ ok: true, data: completedPayment })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    settleRpc.mockResolvedValue({
+      data: { ok: true, already_paid: true, repaired: true },
+      error: null,
+    })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(200)
+    expect(result.body.verified).toBe(true)
+    expect(result.body.repaired).toBe(true)
     expect(result.body.idempotent).toBe(true)
-    expect(escrowUpdate).not.toHaveBeenCalled()
-    expect(recordLedgerLines).not.toHaveBeenCalled()
+    expect(getPayment).toHaveBeenCalledWith(REFERENCE, "live")
+    expect(settleRpc).toHaveBeenCalled()
   })
 
-  it("refuse un enveloppe sandbox en mode live sans appeler GET", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+  it("renvoie 503 si la RPC de règlement échoue (rediffusion attendue, pas d'état partiel)", async () => {
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: completedPayment })
+    settleRpc.mockResolvedValue({
+      data: null,
+      error: { message: "function gwa_settle_geniuspay_payment does not exist" },
+    })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
+    expect(result.status).toBe(503)
+    expect(result.body.code).toBe("GENIUSPAY_SETTLEMENT_PENDING")
+  })
+
+  it("renvoie 503 si la RPC renvoie une réponse invalide", async () => {
+    mockAdmin({ order: pendingOrder })
+    getPayment.mockResolvedValue({ ok: true, data: completedPayment })
+    settleRpc.mockResolvedValue({ data: { ok: false }, error: null })
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
+    expect(result.status).toBe(503)
+    expect(result.body.code).toBe("GENIUSPAY_SETTLEMENT_PENDING")
+  })
+
+  it("refuse une enveloppe sandbox en mode live sans appeler GET", async () => {
+    mockAdmin({ order: pendingOrder })
     const raw = JSON.stringify({
       reference: REFERENCE,
       status: "completed",
@@ -365,10 +305,10 @@ describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
     const result = await handleGeniusPayWebhook(raw, headersFor(raw))
     expect(result.status).toBe(409)
     expect(getPayment).not.toHaveBeenCalled()
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
-  it("ignore un en-tête sandbox non signé si l’enveloppe et le GET sont live", async () => {
+  it("ignore un en-tête sandbox non signé si l'enveloppe et le GET sont live", async () => {
     mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({ ok: true, data: completedPayment })
     const raw = JSON.stringify({
@@ -387,7 +327,7 @@ describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
   })
 
   it("refuse un paiement GET sandbox en mode live", async () => {
-    const { orderUpdate } = mockAdmin({ order: pendingOrder })
+    mockAdmin({ order: pendingOrder })
     getPayment.mockResolvedValue({
       ok: true,
       data: { ...completedPayment, environment: "sandbox" },
@@ -401,10 +341,10 @@ describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
     const result = await handleGeniusPayWebhook(raw, headersFor(raw))
     expect(result.status).toBe(409)
     expect(result.body.error).toBe("Paiement sandbox refusé en mode live")
-    expect(orderUpdate).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 
-  it("vérifie en sandbox quand le mode et l’enveloppe sont sandbox", async () => {
+  it("vérifie en sandbox quand le mode et l'enveloppe sont sandbox", async () => {
     mockAdmin({ order: pendingOrder })
     getGeniusPayMode.mockReturnValue("sandbox")
     getPayment.mockResolvedValue({
@@ -425,9 +365,9 @@ describe("handleGeniusPayWebhook — GET recoupe après HMAC", () => {
 
   it("renvoie 503 si la lecture de la commande échoue", async () => {
     mockAdmin({ order: null, lookupError: { message: "connection reset" } })
-    const raw = JSON.stringify({ reference: REFERENCE, status: "completed", amount: 500 })
-    const result = await handleGeniusPayWebhook(raw, headersFor(raw))
+    const result = await handleGeniusPayWebhook(completedWebhookRaw(), headersFor(completedWebhookRaw()))
     expect(result.status).toBe(503)
     expect(getPayment).not.toHaveBeenCalled()
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 })

@@ -4,6 +4,8 @@ Registre des améliorations et des dettes, avec preuve et décision attendue. Mi
 
 Légende : ✅ fait dans le dépôt · ⏳ attend le go de Yao · 🔧 à faire · ⚠️ urgent
 
+Programme d'amélioration continue : [docs/boucle-amelioration-100.md](./docs/boucle-amelioration-100.md) — boucle hebdomadaire et 100 actions (parcours, sécurité, backoffice, scalabilité, performance terrain).
+
 ## Sécurité
 
 | # | Sujet | État | Preuve / action |

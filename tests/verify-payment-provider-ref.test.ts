@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("server-only", () => ({}))
 
-const { getGeniusPayPayment, checkRateLimit, calls, baseOrder, buyer, orderId, reference, supabase, usesMissingProviderColumn } =
+const { getGeniusPayPayment, checkRateLimit, settleRpc, calls, baseOrder, buyer, orderId, reference, supabase, usesMissingProviderColumn } =
   vi.hoisted(() => {
     type Filter = { op: "eq" | "in"; column: string; value: unknown }
     type QueryCall = {
@@ -96,16 +96,20 @@ const { getGeniusPayPayment, checkRateLimit, calls, baseOrder, buyer, orderId, r
       return builder
     }
 
+    const settleRpc = vi.fn()
+
     const supabase = {
       auth: {
         getUser: async () => ({ data: { user: buyer } }),
       },
       from: (table: string) => createBuilder(table),
+      rpc: settleRpc,
     }
 
     return {
       getGeniusPayPayment: vi.fn(),
       checkRateLimit: vi.fn(),
+      settleRpc,
       calls,
       baseOrder,
       buyer,
@@ -146,6 +150,8 @@ describe("POST /api/orders/[id]/verify-payment", () => {
     calls.length = 0
     baseOrder.payment_status = "processing"
     checkRateLimit.mockResolvedValue({ success: true, remaining: 1, resetAt: 0 })
+    settleRpc.mockReset()
+    settleRpc.mockResolvedValue({ data: { ok: true, already_paid: false, repaired: false }, error: null })
     getGeniusPayPayment.mockReset()
     getGeniusPayPayment.mockResolvedValue({
       ok: true,
@@ -164,8 +170,12 @@ describe("POST /api/orders/[id]/verify-payment", () => {
     const body = await res.json()
 
     expect(res.status).toBe(200)
-    expect(body).toEqual({ status: "paid" })
+    expect(body).toEqual({ status: "paid", repaired: false })
     expect(body.code).toBeUndefined()
+    expect(settleRpc).toHaveBeenCalledWith("gwa_settle_geniuspay_payment", {
+      p_order_id: orderId,
+      p_reference: reference,
+    })
 
     const orderReads = calls.filter((call) => call.table === "orders" && call.select && !call.update)
     expect(orderReads.length).toBeGreaterThan(0)
@@ -176,34 +186,70 @@ describe("POST /api/orders/[id]/verify-payment", () => {
 
     expect(getGeniusPayPayment).toHaveBeenCalledWith(reference)
 
-    const paidUpdate = calls.find(
-      (call) => call.table === "orders" && call.update?.payment_status === "paid",
-    )
-    expect(paidUpdate).toBeTruthy()
-    expect(paidUpdate?.filters).toContainEqual({
-      op: "eq",
-      column: "payment_reference",
-      value: reference,
-    })
-    expect(paidUpdate?.filters.some((filter) => filter.column === "provider_reference")).toBe(
-      false,
-    )
-
+    // La transition vers paid n'est plus un UPDATE applicatif : la RPC atomique la porte.
+    expect(calls.every((call) => call.update?.payment_status !== "paid")).toBe(true)
     expect(calls.some((call) => usesMissingProviderColumn(call))).toBe(false)
   })
 
-  it("reste idempotent si la commande est déjà payée, sans rappeler GeniusPay", async () => {
-    baseOrder.payment_status = "paid"
+  it("règle réellement une commande encore pending (parcours post-checkout) au lieu d'annoncer paid à tort", async () => {
+    baseOrder.payment_status = "pending"
 
     const res = await POST(request(), context())
     const body = await res.json()
 
     expect(res.status).toBe(200)
-    expect(body).toEqual({ status: "paid" })
-    expect(getGeniusPayPayment).not.toHaveBeenCalled()
+    expect(body.status).toBe("paid")
+    // Le règlement passe par la RPC atomique, pas par un update limité à processing.
+    expect(settleRpc).toHaveBeenCalledWith("gwa_settle_geniuspay_payment", {
+      p_order_id: orderId,
+      p_reference: reference,
+    })
+    expect(calls.every((call) => call.update?.payment_status !== "paid")).toBe(true)
+  })
+
+  it("ne renvoie jamais paid si le règlement atomique échoue", async () => {
+    settleRpc.mockResolvedValue({
+      data: null,
+      error: { message: "function gwa_settle_geniuspay_payment does not exist" },
+    })
+
+    const res = await POST(request(), context())
+    const body = await res.json()
+
+    expect(res.status).toBe(503)
+    expect(body.code).toBe("SETTLEMENT_PENDING")
+    expect(body.status).not.toBe("paid")
+  })
+
+  it("revérifie une commande déjà payée et laisse la RPC réparer un état partiel", async () => {
+    baseOrder.payment_status = "paid"
+    settleRpc.mockResolvedValue({ data: { ok: true, already_paid: true, repaired: true }, error: null })
+
+    const res = await POST(request(), context())
+    const body = await res.json()
+
+    expect(res.status).toBe(200)
+    expect(body).toEqual({ status: "paid", repaired: true })
+    expect(getGeniusPayPayment).toHaveBeenCalledWith(reference)
+    expect(settleRpc).toHaveBeenCalled()
 
     const orderRead = calls.find((call) => call.table === "orders" && call.select && !call.update)
     expect(orderRead?.select).toMatch(/\bpayment_reference\b/)
     expect(orderRead?.select).not.toMatch(/\bprovider_reference\b/)
+  })
+
+  it("refuse un statut fournisseur failed/cancelled qui contredit une commande payée", async () => {
+    baseOrder.payment_status = "paid"
+    getGeniusPayPayment.mockResolvedValue({
+      ok: true,
+      data: { reference, amount: 2500, currency: "XOF", status: "failed", metadata: { order_id: orderId } },
+    })
+
+    const res = await POST(request(), context())
+    const body = await res.json()
+
+    expect(res.status).toBe(409)
+    expect(body.code).toBe("PAYMENT_STATE_MISMATCH")
+    expect(settleRpc).not.toHaveBeenCalled()
   })
 })
