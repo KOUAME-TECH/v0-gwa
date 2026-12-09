@@ -58,6 +58,9 @@ export async function proxy(request: NextRequest) {
     const response = NextResponse.next({
       request: { headers: request.headers },
     })
+    if (pathname.startsWith("/api/admin")) {
+      response.headers.set("Cache-Control", PRIVATE_NO_STORE)
+    }
 
     const supabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -82,6 +85,12 @@ export async function proxy(request: NextRequest) {
     } = await supabase.auth.getUser()
 
     if (!user) {
+      if (pathname.startsWith("/api/")) {
+        return NextResponse.json(
+          { error: "Non authentifié" },
+          { status: 401, headers: { "Cache-Control": PRIVATE_NO_STORE } },
+        )
+      }
       const url = request.nextUrl.clone()
       url.pathname = "/auth/login"
       url.searchParams.set("redirect", pathname)
@@ -100,7 +109,10 @@ export async function proxy(request: NextRequest) {
 
     if (!adminRole) {
       if (pathname.startsWith("/api/")) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 })
+        return NextResponse.json(
+          { error: "Forbidden" },
+          { status: 403, headers: { "Cache-Control": PRIVATE_NO_STORE } },
+        )
       }
       const url = request.nextUrl.clone()
       url.pathname = "/"

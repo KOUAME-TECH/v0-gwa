@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { validateManualPayoutUpdate } from "@/lib/wallet/manual-payout-admin"
 
@@ -14,10 +15,7 @@ export async function PATCH(request: NextRequest, context: Context) {
 
     const gate = await requireAdminSection("finances")
     if (!gate.isAdmin || !gate.admin || !gate.user) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { id } = await context.params
@@ -88,7 +86,7 @@ export async function PATCH(request: NextRequest, context: Context) {
         return NextResponse.json({ error: "La référence ne peut pas dépasser 128 caractères" }, { status: 400 })
       }
       if (/finance admin/i.test(error.message)) {
-        return NextResponse.json({ error: "Accès finance refusé" }, { status: 403 })
+        return adminJson({ error: "Accès finance refusé" }, 403)
       }
       console.error("[api/admin/payouts PATCH]", error.message)
       return NextResponse.json({ error: "Mise à jour impossible" }, { status: 400 })

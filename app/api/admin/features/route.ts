@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { resolveClientIpOrNull } from "@/lib/security/client-ip"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { canToggleFeatureFlag } from "@/lib/auth/admin-permissions"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import {
@@ -22,10 +23,7 @@ import { clearFeatureFlagCache } from "@/lib/feature-flags/core"
 const NO_STORE = { "Cache-Control": "no-store" }
 
 function deny(gate: { user: unknown; error?: string | null }) {
-  return NextResponse.json(
-    { error: gate.error || "Accès refusé" },
-    { status: gate.user ? 403 : 401, headers: NO_STORE },
-  )
+  return denyAdminAccess(gate)
 }
 
 export async function GET() {
@@ -79,10 +77,7 @@ export async function PATCH(request: NextRequest) {
     const input = parsed.data
 
     if (!canToggleFeatureFlag(gate.role.role, input.name)) {
-      return NextResponse.json(
-        { error: "Rôle insuffisant pour ce drapeau" },
-        { status: 403, headers: NO_STORE },
-      )
+      return adminJson({ error: "Rôle insuffisant pour ce drapeau" }, 403)
     }
 
     const { data: before, error: readError } = await gate.admin

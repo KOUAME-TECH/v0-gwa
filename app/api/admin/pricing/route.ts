@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { canEditCommercialSettings } from "@/lib/auth/admin-permissions"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
@@ -45,10 +46,7 @@ export async function GET() {
   try {
     const gate = await requireAdminSection("pricing")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
     const [plans, settings, audit, platformRows, grid, paramAudit] = await Promise.all([
       gate.admin.from("pricing_plans").select("*").order("target").order("monthly_fee"),
@@ -96,15 +94,12 @@ export async function PATCH(request: NextRequest) {
     }
     const gate = await requireAdminSection("pricing")
     if (!gate.isAdmin || !gate.admin || !gate.user || !gate.role) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
     if (!canEditCommercialSettings(gate.role.role)) {
-      return NextResponse.json(
+      return adminJson(
         { error: "Seul un responsable financier peut modifier ces montants." },
-        { status: 403 },
+        403,
       )
     }
 

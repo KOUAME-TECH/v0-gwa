@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { AdminAnalyticsError, loadAdminAnalytics, parseAnalyticsPeriod } from "@/lib/admin/analytics"
 
 const NO_STORE = { "Cache-Control": "private, no-store" }
@@ -13,10 +14,7 @@ export async function GET(request: NextRequest) {
   try {
     const gate = await requireAdminSection("analytics")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401, headers: NO_STORE },
-      )
+      return denyAdminAccess(gate)
     }
     const period = parseAnalyticsPeriod(request.nextUrl.searchParams.get("period"))
     const data = await loadAdminAnalytics(gate.admin, period)
