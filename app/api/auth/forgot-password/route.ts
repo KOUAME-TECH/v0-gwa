@@ -9,15 +9,13 @@ import { checkRateLimit } from "@/lib/security/rate-limiter"
  * réponse succès identique que le compte existe ou non.
  */
 function safeOrigin(request: Request): string {
-  const origin = request.headers.get("origin")
-  if (origin) {
+  // NEXT_PUBLIC_SITE_URL, jamais l'en-tête Origin (falsifiable avec un en-tête Authorization).
+  const configured = process.env.NEXT_PUBLIC_SITE_URL
+  if (configured) {
     try {
-      const u = new URL(origin)
-      if (u.protocol === "https:" || u.hostname === "localhost") {
-        return u.origin
-      }
+      return new URL(configured).origin
     } catch {
-      /* fall through */
+      /* repli */
     }
   }
   return new URL(request.url).origin

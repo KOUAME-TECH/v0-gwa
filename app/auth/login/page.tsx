@@ -17,6 +17,9 @@ import {
   EMAIL_OTP_LENGTH,
   EMAIL_OTP_SEND_FAILED,
   EMAIL_OTP_SENT,
+  EMAIL_OTP_COOLDOWN_SECONDS,
+  EMAIL_OTP_INVALID,
+  EMAIL_OTP_TTL_SECONDS,
   isEmailOtpLengthValid,
   isSmsDeliveryFailure,
   normalizeEmail,
@@ -50,6 +53,7 @@ function LoginForm() {
   const [emailStep, setEmailStep] = useState<"password" | "otp-request" | "otp-verify">("password")
   const [emailOtp, setEmailOtp] = useState("")
   const [emailOtpExpiresAt, setEmailOtpExpiresAt] = useState(0)
+  const [emailResendAt, setEmailResendAt] = useState(0)
   const [emailNotice, setEmailNotice] = useState<string | null>(null)
   const [password, setPassword] = useState("")
   const [isLoading, setIsLoading] = useState(false)
@@ -97,15 +101,20 @@ function LoginForm() {
   )
 
   /**
-   * Envoie réellement le code e-mail (POST /api/auth/email-otp) ; l'étape de
-   * saisie n'est affichée que si l'envoi a réussi. Sinon : erreur claire, on
-   * reste sur l'étape de demande avec un bouton « Réessayer ».
+   * Envoie le code e-mail (POST /api/auth/email-otp). L'étape de saisie n'est affichée que si le
+   * serveur répond 200. Depuis l'étape « code », un renvoi qui échoue NE fait PAS quitter cette
+   * étape : le code déjà reçu reste saisissable (erreur affichée, étape inchangée).
    */
   const sendEmailOtp = async (rawEmail: string) => {
+    const inVerifyStep = emailStep === "otp-verify"
     const target = normalizeEmail(rawEmail)
     if (!target) {
       setError("Indiquez une adresse e-mail valide pour recevoir un code.")
-      setEmailStep("otp-request")
+      if (!inVerifyStep) setEmailStep("otp-request")
+      return
+    }
+    if (inVerifyStep && Date.now() < emailResendAt) {
+      setError(`Patientez ${EMAIL_OTP_COOLDOWN_SECONDS} s entre deux envois de code.`)
       return
     }
     setError(null)
@@ -119,21 +128,23 @@ function LoginForm() {
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
         setError(data.error || EMAIL_OTP_SEND_FAILED)
-        setEmailStep("otp-request")
+        if (!inVerifyStep) setEmailStep("otp-request")
         setIsLoading(false)
         return
       }
       setEmailNotice(data.message || EMAIL_OTP_SENT)
       setEmailOtp("")
-      setEmailOtpExpiresAt(Date.now() + 3_600_000)
+      setEmailOtpExpiresAt(Date.now() + EMAIL_OTP_TTL_SECONDS * 1000)
+      setEmailResendAt(Date.now() + EMAIL_OTP_COOLDOWN_SECONDS * 1000)
       setEmailStep("otp-verify")
     } catch {
       setError(EMAIL_OTP_SEND_FAILED)
-      setEmailStep("otp-request")
+      if (!inVerifyStep) setEmailStep("otp-request")
     }
     setIsLoading(false)
   }
 
+  /** Vérification CÔTÉ SERVEUR (compteur d'essais, expiration) ; la session est posée par le serveur. */
   const handleVerifyEmailOtp = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!isEmailOtpLengthValid(emailOtp)) {
@@ -148,20 +159,19 @@ function LoginForm() {
     setError(null)
     setIsLoading(true)
     try {
-      const supabase = createClient()
-      const { data, error: otpError } = await supabase.auth.verifyOtp({
-        email: target,
-        token: emailOtp.trim(),
-        type: "email",
+      const res = await fetch("/api/auth/email-otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target, code: emailOtp.trim() }),
       })
-      if (otpError) {
-        setError(mapAuthErrorMessage(otpError.message))
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(data.error || EMAIL_OTP_INVALID)
+        setEmailOtp("")
         setIsLoading(false)
         return
       }
-      if (data.user) {
-        await redirectAfterAuth()
-      }
+      await redirectAfterAuth()
     } catch {
       setError("Connexion au serveur impossible. Vérifiez votre réseau.")
     }
