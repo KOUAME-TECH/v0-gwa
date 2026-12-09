@@ -44,6 +44,8 @@ export type MarginSimulation = PricingQuote & {
   aggregator_fee: number
   gwa_net_margin: number
   margin_alert: boolean
+  /** Payout déduit de la marge (platform_settings.payout_fee_cost) ; absent si non fourni. Quota payout_included non modélisé. */
+  payout_fee?: number
 }
 
 export { PRICING_SEED, seedPlan } from "@/lib/pricing/published-grid"
@@ -80,9 +82,15 @@ export type QuoteOptions = {
   /**
    * Garde-fou zéro perte (opt-in, éteint par défaut). Frais lus de la configuration
    * (pricing_settings, platform_settings), jamais codés. Sans effet sur les commandes réelles
-   * (tarifées par gwa_quote_pricing) tant qu'une migration SQL 093 n'existe pas.
+   * (tarifées par gwa_quote_pricing) tant qu'une migration SQL 094 n'existe pas.
    */
   zeroLoss?: ZeroLossOptions | null
+  /**
+   * Coût de payout par commande (platform_settings.payout_fee_cost) déduit de la marge simulée.
+   * Absent / null : marge historique (sans payout). Le quota payout_included de l'offre n'est PAS modélisé :
+   * le payout est compté sur chaque commande (cas « hors quota »).
+   */
+  payoutFeeCost?: number | null
 }
 
 export function normalizeSurplusMode(value: unknown): FranchiseSurplusMode {
@@ -184,12 +192,15 @@ export function simulateMargin(
 ): MarginSimulation {
   const quote = quotePricing(plan, productPrice, options)
   const aggregatorFee = roundFcfa(quote.total_amount * aggregator.rate + aggregator.fixed)
-  const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee
+  const rawPayout = options?.payoutFeeCost
+  const payout = typeof rawPayout === "number" && Number.isFinite(rawPayout) && rawPayout >= 0 ? roundFcfa(rawPayout) : null
+  const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee - (payout ?? 0)
   return {
     ...quote,
     aggregator_fee: aggregatorFee,
     gwa_net_margin: gwaNetMargin,
     margin_alert: gwaNetMargin < aggregator.alertBelow,
+    ...(payout == null ? {} : { payout_fee: payout }),
   }
 }
 

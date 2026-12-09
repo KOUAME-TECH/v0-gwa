@@ -13,7 +13,7 @@
  *
  * LIMITE : les commandes réelles sont tarifées par la fonction SQL gwa_quote_pricing
  * (trigger orders). Ce module ne protège donc aucune commande tant qu'une migration SQL
- * équivalente (093) n'existe pas. Il sert au simulateur admin et à la spécification.
+ * équivalente (094) n'existe pas. Il sert au simulateur admin et à la spécification.
  */
 
 export type ZeroLossFees = {
