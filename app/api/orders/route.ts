@@ -240,15 +240,24 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "La commande n’a pas pu être créée. Réessaie." }, { status: 400 })
     }
 
-    await supabase.from("escrow_transactions").insert({
+    // Séquestre via le client service_role : le trigger protect_escrow_insert refuse
+    // tout autre rôle. Sans ligne de séquestre, la RPC 091 ne peut pas régler la commande.
+    const { error: escrowError } = await admin.from("escrow_transactions").insert({
       order_id: order.id,
       tranche_numero: 1,
-      montant_fcfa: Math.round(totalAmount),
+      montant_fcfa: Math.round(Number(order.total_amount ?? totalAmount)),
       pourcentage: 100,
       status: "pending",
       due_event: "livraison",
       due_days: 7,
     })
+    if (escrowError) {
+      console.error("[api/orders escrow]", escrowError.message)
+      await admin.from("order_items").delete().eq("order_id", order.id)
+      await admin.from("orders").delete().eq("id", order.id)
+      for (const previous of reservations) await releaseProduct(admin as never, previous)
+      return NextResponse.json({ error: "La commande n’a pas pu être créée. Réessaie." }, { status: 500 })
+    }
 
     await supabase.from("order_audit_log").insert({
       order_id: order.id,

@@ -1,0 +1,6 @@
+-- Rollback complet en ordre inverse (091 puis 090). PRÉREQUIS : repli applicatif sur ac9a091 effectué et READY.
+-- Rollback de 090 seul possible à tout moment : \ir ../../090_write_lockdown_admin_audit_factoring.rollback.sql
+\set ON_ERROR_STOP on
+\ir ../../091_atomic_geniuspay_settlement.rollback.sql
+\ir ../../090_write_lockdown_admin_audit_factoring.rollback.sql
+\ir verify.sql
