@@ -133,6 +133,7 @@ export function MarginSimulatorTables({
               <th className="px-3 py-2">Total payé</th>
               <th className="px-3 py-2">Agrégateur</th>
               <th className="px-3 py-2">Marge / commande</th>
+              {platform.zeroLoss?.enabled ? <th className="px-3 py-2">Zéro perte (simulé)</th> : null}
               <th className="px-3 py-2">Abo inclus, 10 cmd</th>
               <th className="px-3 py-2">Abo inclus, 30 cmd</th>
             </tr>
@@ -156,6 +157,13 @@ export function MarginSimulatorTables({
                       {money(row.gwa_net_margin)}
                       {row.gwa_net_margin < 0 ? " · perte" : row.margin_alert ? " · sous le seuil" : ""}
                     </td>
+                    {platform.zeroLoss?.enabled ? (
+                      <td className="px-3 py-2 text-xs" data-testid="zero-loss-adjustment">
+                        {row.zero_loss_adjustment?.applied
+                          ? `+${money(row.zero_loss_adjustment.raised_by)} (min ${money(row.zero_loss_adjustment.min_commission)})`
+                          : "aucun ajustement"}
+                      </td>
+                    ) : null}
                     <td className={`px-3 py-2 ${tone(a10.perOrder)}`}>
                       {money(a10.perOrder)} <span className="text-xs text-[#6B7280]">({money(a10.monthly)} / mois)</span>
                     </td>

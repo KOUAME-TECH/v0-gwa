@@ -176,6 +176,7 @@ export default function AdminPricingPage() {
   const [platform, setPlatform] = useState<PlatformPricing>(EMPTY_PLATFORM)
   const [loaded, setLoaded] = useState(false)
   const [basket, setBasket] = useState(100_000)
+  const [zeroLossSim, setZeroLossSim] = useState(false)
   const [error, setError] = useState("")
 
   const load = useCallback(async () => {
@@ -267,6 +268,10 @@ export default function AdminPricingPage() {
         <Button variant="secondary" onClick={saveSettings}>
           Enregistrer les paramètres du simulateur
         </Button>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={zeroLossSim} onChange={(e) => setZeroLossSim(e.target.checked)} />
+          Simuler la règle zéro perte (simulation seulement : aucun prix réel n'est modifié)
+        </label>
         {loaded ? <MarginSimulatorTables
           plans={plans}
           aggregator={{
@@ -274,7 +279,17 @@ export default function AdminPricingPage() {
             fixed: Number(settings.aggregator_fixed),
             alertBelow: Number(settings.margin_alert_fcfa),
           }}
-          platform={platform}
+          platform={{
+            ...platform,
+            zeroLoss: zeroLossSim
+              ? {
+                  enabled: true,
+                  aggregatorRate: Number(settings.aggregator_rate),
+                  aggregatorFixed: Number(settings.aggregator_fixed),
+                  payoutFeeCost: Number(platform.payoutFeeCost ?? 0),
+                }
+              : null,
+          }}
           basket={basket}
         /> : <p className="text-sm text-[#6B7280]">Chargement des valeurs de la base…</p>}
       </section>
