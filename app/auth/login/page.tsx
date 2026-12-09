@@ -12,6 +12,15 @@ import { mapAuthErrorMessage } from "@/lib/auth/auth-errors"
 import { PhoneInput } from "@/components/auth/phone-input"
 import { OtpInput, OtpCountdown } from "@/components/auth/otp-input"
 import { maskPhone } from "@/lib/auth/phone"
+import {
+  EMAIL_OTP_HINT,
+  EMAIL_OTP_LENGTH,
+  EMAIL_OTP_SEND_FAILED,
+  EMAIL_OTP_SENT,
+  isEmailOtpLengthValid,
+  isSmsDeliveryFailure,
+  normalizeEmail,
+} from "@/lib/auth/email-otp"
 import { HibpPasswordBanner } from "@/components/auth/hibp-password-banner"
 import { GoogleOAuthButton } from "@/components/auth/google-oauth-button"
 import { GwaMark } from "@/components/brand/gwa-mark"
@@ -37,6 +46,11 @@ function LoginForm() {
 
   const [showPassword, setShowPassword] = useState(false)
   const [email, setEmail] = useState("")
+  /** password : mot de passe ; otp-request : demander un code ; otp-verify : saisir le code (seulement après envoi réussi). */
+  const [emailStep, setEmailStep] = useState<"password" | "otp-request" | "otp-verify">("password")
+  const [emailOtp, setEmailOtp] = useState("")
+  const [emailOtpExpiresAt, setEmailOtpExpiresAt] = useState(0)
+  const [emailNotice, setEmailNotice] = useState<string | null>(null)
   const [password, setPassword] = useState("")
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -82,6 +96,78 @@ function LoginForm() {
     [router, redirectTo],
   )
 
+  /**
+   * Envoie réellement le code e-mail (POST /api/auth/email-otp) ; l'étape de
+   * saisie n'est affichée que si l'envoi a réussi. Sinon : erreur claire, on
+   * reste sur l'étape de demande avec un bouton « Réessayer ».
+   */
+  const sendEmailOtp = async (rawEmail: string) => {
+    const target = normalizeEmail(rawEmail)
+    if (!target) {
+      setError("Indiquez une adresse e-mail valide pour recevoir un code.")
+      setEmailStep("otp-request")
+      return
+    }
+    setError(null)
+    setIsLoading(true)
+    try {
+      const res = await fetch("/api/auth/email-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(data.error || EMAIL_OTP_SEND_FAILED)
+        setEmailStep("otp-request")
+        setIsLoading(false)
+        return
+      }
+      setEmailNotice(data.message || EMAIL_OTP_SENT)
+      setEmailOtp("")
+      setEmailOtpExpiresAt(Date.now() + 3_600_000)
+      setEmailStep("otp-verify")
+    } catch {
+      setError(EMAIL_OTP_SEND_FAILED)
+      setEmailStep("otp-request")
+    }
+    setIsLoading(false)
+  }
+
+  const handleVerifyEmailOtp = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!isEmailOtpLengthValid(emailOtp)) {
+      setError(`Entrez les ${EMAIL_OTP_LENGTH} chiffres du code reçu par e-mail.`)
+      return
+    }
+    const target = normalizeEmail(email)
+    if (!target) {
+      setEmailStep("otp-request")
+      return
+    }
+    setError(null)
+    setIsLoading(true)
+    try {
+      const supabase = createClient()
+      const { data, error: otpError } = await supabase.auth.verifyOtp({
+        email: target,
+        token: emailOtp.trim(),
+        type: "email",
+      })
+      if (otpError) {
+        setError(mapAuthErrorMessage(otpError.message))
+        setIsLoading(false)
+        return
+      }
+      if (data.user) {
+        await redirectAfterAuth()
+      }
+    } catch {
+      setError("Connexion au serveur impossible. Vérifiez votre réseau.")
+    }
+    setIsLoading(false)
+  }
+
   const handleSendOtp = async () => {
     setIsLoading(true)
     setError(null)
@@ -91,12 +177,22 @@ function LoginForm() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone, countryCode }),
       })
-      const data = await res.json()
+      const data = await res.json().catch(() => ({}))
       if (!res.ok) {
-        if (data.code === "SMS_SEND_FAILED") {
-          setError(
-            "SMS indisponible pour le moment. Connectez-vous par email, ou réessayez plus tard.",
-          )
+        if (isSmsDeliveryFailure(res.status, data.code)) {
+          // Le SMS n'est pas parti : on bascule sur l'e-mail. Le code e-mail
+          // n'est envoyé (et l'étape « code » affichée) que si on connaît une
+          // adresse valide et que l'envoi réussit.
+          setAuthTab("email")
+          setEmailOtp("")
+          setIsLoading(false)
+          if (normalizeEmail(email)) {
+            await sendEmailOtp(email)
+          } else {
+            setEmailStep("otp-request")
+            setError(EMAIL_OTP_HINT)
+          }
+          return
         } else {
           setError(data.error || "Envoi impossible")
         }
@@ -239,6 +335,9 @@ function LoginForm() {
             setAuthTab(v as "phone" | "email")
             setError(null)
             setPhoneStep("input")
+            setEmailStep("password")
+            setEmailOtp("")
+            setEmailNotice(null)
           }}
           className="w-full"
         >
@@ -339,7 +438,8 @@ function LoginForm() {
           </TabsContent>
 
           <TabsContent value="email" className="mt-0">
-            <form onSubmit={handleEmailLogin} className="space-y-5">
+            {emailStep === "password" ? (
+              <form onSubmit={handleEmailLogin} className="space-y-5">
               <div>
                 <label htmlFor="email" className="mb-2 block text-sm font-medium text-[#374151]">
                   Email
@@ -398,7 +498,105 @@ function LoginForm() {
               >
                 {isLoading ? "Connexion…" : "Se connecter"}
               </Button>
+              <button
+                type="button"
+                className="w-full text-center text-sm font-medium text-[#1F5C2E] underline-offset-2 hover:underline disabled:opacity-40"
+                disabled={isLoading}
+                onClick={() => {
+                  setError(null)
+                  setEmailStep("otp-request")
+                  if (normalizeEmail(email)) void sendEmailOtp(email)
+                }}
+              >
+                Recevoir un code par e-mail
+              </button>
             </form>
+            ) : emailStep === "otp-request" ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void sendEmailOtp(email)
+                }}
+                className="space-y-5"
+                data-testid="email-otp-request"
+              >
+              <div>
+                <label htmlFor="email" className="mb-2 block text-sm font-medium text-[#374151]">
+                  Email
+                </label>
+                <Input
+                  id="email"
+                  type="email"
+                  placeholder="ex. ama@email.com"
+                  className="h-12 rounded-xl border-[#E5E7EB] bg-white text-[15px] focus:border-[#1F5C2E] focus:ring-[#1F5C2E]/20"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  autoComplete="email"
+                />
+              </div>
+
+              <p className="text-xs leading-relaxed text-[#6B7280]">
+                On t'envoie un code à {EMAIL_OTP_LENGTH} chiffres par e-mail, sans mot de passe.
+              </p>
+              <Button
+                type="submit"
+                className="h-12 w-full rounded-xl bg-[#1F5C2E] text-[15px] font-semibold hover:bg-[#184a25]"
+                disabled={isLoading || !normalizeEmail(email)}
+              >
+                {isLoading ? "Envoi…" : error ? "Réessayer" : "Envoyer le code"}
+              </Button>
+              <button
+                type="button"
+                className="w-full text-center text-sm text-[#6B7280]"
+                onClick={() => {
+                  setEmailStep("password")
+                  setError(null)
+                }}
+              >
+                Utiliser mon mot de passe
+              </button>
+            </form>
+            ) : (
+              <form onSubmit={handleVerifyEmailOtp} className="space-y-5" data-testid="email-otp-verify">
+                <p className="text-sm leading-relaxed text-[#4B5563]" data-testid="email-otp-hint">
+                  {emailNotice || EMAIL_OTP_SENT}
+                </p>
+                <OtpInput length={EMAIL_OTP_LENGTH} value={emailOtp} onChange={setEmailOtp} disabled={isLoading} />
+                {emailOtpExpiresAt > 0 && (
+                  <div className="text-center text-sm">
+                    <span className="text-[#6B7280]">Expire dans </span>
+                    <OtpCountdown expiresAt={emailOtpExpiresAt} />
+                  </div>
+                )}
+                <Button
+                  type="submit"
+                  className="h-12 w-full rounded-xl bg-[#1F5C2E] text-[15px] font-semibold hover:bg-[#184a25]"
+                  disabled={isLoading || !isEmailOtpLengthValid(emailOtp)}
+                >
+                  {isLoading ? "Vérification…" : "Valider le code"}
+                </Button>
+                <button
+                  type="button"
+                  className="w-full text-center text-sm font-medium text-[#1F5C2E] disabled:opacity-40"
+                  disabled={isLoading}
+                  onClick={() => void sendEmailOtp(email)}
+                >
+                  Renvoyer le code
+                </button>
+                <button
+                  type="button"
+                  className="w-full text-center text-sm text-[#6B7280]"
+                  onClick={() => {
+                    setEmailStep("password")
+                    setEmailOtp("")
+                    setError(null)
+                  }}
+                >
+                  Revenir au mot de passe
+                </button>
+              </form>
+            )}
           </TabsContent>
         </Tabs>
 
