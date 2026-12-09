@@ -1,0 +1,4 @@
+-- Fenêtre, étape B : 091 SEULE, uniquement si l'étape A est conforme. Puis verify (toutes les lignes ok_apres = true).
+\set ON_ERROR_STOP on
+\ir ../../091_atomic_geniuspay_settlement.sql
+\ir verify.sql
