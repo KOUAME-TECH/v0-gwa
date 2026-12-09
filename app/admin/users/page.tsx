@@ -51,7 +51,13 @@ import {
   Download,
   RefreshCw,
   UserPlus,
+  Trash2,
 } from "lucide-react"
+import {
+  DELETION_REASON_CODES,
+  DELETION_REASON_LABELS,
+  canInitiateProfileDeletion,
+} from "@/lib/admin/profile-deletion"
 import {
   ADMIN_ROLE_LABELS,
   type AdminRole,
@@ -70,6 +76,9 @@ interface User {
   is_verified: boolean
   is_suspended: boolean
   suspended_reason?: string
+  deleted_at?: string | null
+  moderation_flag?: string | null
+  deletion_reason?: string | null
   rating?: number
   total_reviews?: number
   created_at: string
@@ -86,10 +95,17 @@ export default function AdminUsersPage() {
   const [selectedUser, setSelectedUser] = useState<User | null>(null)
   const [suspendDialogOpen, setSuspendDialogOpen] = useState(false)
   const [suspendReason, setSuspendReason] = useState("")
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
+  const [deleteReason, setDeleteReason] = useState("")
+  const [deleteMode, setDeleteMode] = useState<"soft_delete" | "request_hard_delete" | "mark_fake_profile">("soft_delete")
   const [actionLoading, setActionLoading] = useState(false)
   const [totalCount, setTotalCount] = useState(0)
   const [page, setPage] = useState(0)
   const [callerRole, setCallerRole] = useState<AdminRole | null>(null)
+  /** Fourni par /api/admin/users : drapeau profile_deletion + schéma 093 + rôle initiateur. */
+  const [profileDeletionEnabled, setProfileDeletionEnabled] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
   const pageSize = 20
 
   useEffect(() => {
@@ -126,6 +142,7 @@ export default function AdminUsersPage() {
       if (!res.ok) throw new Error(payload.error || "Chargement impossible")
       setUsers(payload.users || [])
       setTotalCount(payload.total || 0)
+      setProfileDeletionEnabled(payload.profileDeletion?.enabled === true)
       if (payload.callerRole && isAdminRole(payload.callerRole)) {
         setCallerRole(payload.callerRole)
       }
@@ -277,6 +294,57 @@ export default function AdminUsersPage() {
     return <Badge variant={config.variant}>{config.label}</Badge>
   }
 
+
+  // Inerte tant que le drapeau profile_deletion est éteint ou que 093 n'est pas appliquée.
+  const canDeleteProfiles =
+    profileDeletionEnabled && callerRole !== null && canInitiateProfileDeletion(callerRole)
+
+  const handleDeleteProfile = async () => {
+    if (!selectedUser || !deleteReason) return
+    setActionLoading(true)
+    setDeleteError(null)
+    try {
+      const res = await fetch(`/api/admin/users/${selectedUser.id}/deletion`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: deleteMode, reason_code: deleteReason }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setDeleteError(data.error || "Action impossible")
+        setActionLoading(false)
+        return
+      }
+      if (deleteMode === "request_hard_delete") {
+        setDeleteNotice(data.message || "Demande de purge envoyée.")
+        setDeleteDialogOpen(false)
+        setDeleteReason("")
+        setActionLoading(false)
+        return
+      }
+      setDeleteNotice(data.message || null)
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === selectedUser.id
+            ? {
+                ...u,
+                is_suspended: deleteMode === "soft_delete" ? true : u.is_suspended,
+                deleted_at: deleteMode === "soft_delete" ? new Date().toISOString() : u.deleted_at,
+                moderation_flag: "fake_profile",
+                deletion_reason: deleteReason,
+              }
+            : u,
+        ),
+      )
+      setDeleteDialogOpen(false)
+      setDeleteReason("")
+    } catch (err) {
+      console.error("[admin/users delete]", err)
+      setDeleteError("Connexion impossible. Réessayez.")
+    }
+    setActionLoading(false)
+  }
+
   const getAdminRoleBadge = (role: AdminRole | null | undefined) => {
     if (!role) return null
     return (
@@ -309,6 +377,12 @@ export default function AdminUsersPage() {
           </Button>
         </div>
       </div>
+
+      {deleteNotice ? (
+        <div className="rounded-md border border-[#2F7D32]/30 bg-[#2F7D32]/5 p-3 text-sm" role="status">
+          {deleteNotice}
+        </div>
+      ) : null}
 
       <Card>
         <CardHeader>
@@ -347,6 +421,7 @@ export default function AdminUsersPage() {
                   <SelectItem value="verified">Vérifiés</SelectItem>
                   <SelectItem value="unverified">Non vérifiés</SelectItem>
                   <SelectItem value="suspended">Suspendus</SelectItem>
+                  {profileDeletionEnabled ? <SelectItem value="fake">Faux profils</SelectItem> : null}
                 </SelectContent>
               </Select>
             </div>
@@ -398,7 +473,13 @@ export default function AdminUsersPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex flex-col gap-1">
-                            {user.is_suspended && (
+                            {user.deleted_at && (
+                              <Badge variant="destructive">Supprimé</Badge>
+                            )}
+                            {user.moderation_flag === "fake_profile" && !user.deleted_at && (
+                              <Badge variant="destructive">Faux profil</Badge>
+                            )}
+                            {user.is_suspended && !user.deleted_at && (
                               <Badge variant="destructive">Suspendu</Badge>
                             )}
                             {user.is_verified && (
@@ -455,6 +536,47 @@ export default function AdminUsersPage() {
                                   <Ban className="h-4 w-4 mr-2" />
                                   Suspendre
                                 </DropdownMenuItem>
+                              )}
+                              {canDeleteProfiles && !user.deleted_at && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    onClick={() => {
+                                      setSelectedUser(user)
+                                      setDeleteMode("mark_fake_profile")
+                                      setDeleteReason("")
+                                      setDeleteDialogOpen(true)
+                                    }}
+                                  >
+                                    <Trash2 className="h-4 w-4 mr-2" />
+                                    Marquer comme faux profil
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    className="text-destructive"
+                                    onClick={() => {
+                                      setSelectedUser(user)
+                                      setDeleteMode("soft_delete")
+                                      setDeleteReason("")
+                                      setDeleteDialogOpen(true)
+                                    }}
+                                  >
+                                    <Trash2 className="h-4 w-4 mr-2" />
+                                    Supprimer (anonymiser)
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    className="text-destructive"
+                                    onClick={() => {
+                                      setSelectedUser(user)
+                                      setDeleteMode("request_hard_delete")
+                                      setDeleteReason("")
+                                      setDeleteError(null)
+                                      setDeleteDialogOpen(true)
+                                    }}
+                                  >
+                                    <Trash2 className="h-4 w-4 mr-2" />
+                                    Demander la purge
+                                  </DropdownMenuItem>
+                                </>
                               )}
                               {canManageRoles && user.admin_role !== "super_admin" && (
                                 <>
@@ -582,6 +704,62 @@ export default function AdminUsersPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {deleteMode === "mark_fake_profile"
+                ? "Marquer comme faux profil"
+                : deleteMode === "request_hard_delete"
+                  ? "Demander la purge du compte"
+                  : "Supprimer le profil"}
+            </DialogTitle>
+            <DialogDescription>
+              {deleteMode === "request_hard_delete"
+                ? "Le profil est retiré immédiatement (connexion bloquée, annonces retirées). La purge supprime ensuite le compte après un délai de grâce (30 jours, 14 si demandée par l'utilisateur), sans litige, commande en cours ni gel, et seulement sans écriture comptable. Elle doit être validée par un second administrateur (super admin ou responsable financier)."
+                : "Suppression logique : connexion bloquée et annonces retirées, aucune donnée effacée pendant le délai de grâce ; les écritures comptables sont conservées. Choisissez un motif (code neutre : n'écrivez aucune donnée personnelle)."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-4">
+            <p className="text-sm font-medium">{selectedUser?.full_name}</p>
+            <div className="space-y-2">
+              <Label htmlFor="delete-reason">Motif (obligatoire)</Label>
+              <select
+                id="delete-reason"
+                className="w-full rounded-md border bg-background p-2 text-sm"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+              >
+                <option value="">Choisir un motif…</option>
+                {DELETION_REASON_CODES.map((code) => (
+                  <option key={code} value={code}>
+                    {DELETION_REASON_LABELS[code]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {deleteError ? (
+              <p className="text-sm text-destructive" role="alert">
+                {deleteError}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)} className="bg-transparent">
+              Annuler
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleDeleteProfile}
+              disabled={actionLoading || !deleteReason}
+            >
+              {actionLoading ? "Traitement…" : "Confirmer"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
     </div>
   )
 }

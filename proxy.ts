@@ -8,6 +8,7 @@ import {
   fetchFeatureFlag,
   walletPathScope,
 } from "@/lib/feature-flags/core"
+import { canAccessSection, isAdminRole, proxyEnforcedSection } from "@/lib/auth/admin-permissions"
 
 const PRIVATE_NO_STORE = "private, no-store"
 
@@ -93,7 +94,7 @@ export async function proxy(request: NextRequest) {
     // (only is_active_admin / is_super_admin, EXECUTE revoked from authenticated).
     const { data: adminRole } = await supabase
       .from("admin_roles")
-      .select("id")
+      .select("id, role")
       .eq("user_id", user.id)
       .eq("is_active", true)
       .maybeSingle()
@@ -105,6 +106,27 @@ export async function proxy(request: NextRequest) {
       const url = request.nextUrl.clone()
       url.pathname = "/"
       return NextResponse.redirect(url)
+    }
+
+    // Matrice de rôles appliquée dès le proxy pour les sections sensibles
+    // (users : finance_admin approuve les purges mais n'administre pas les comptes).
+    const enforced = proxyEnforcedSection(pathname)
+    if (enforced) {
+      const role = (adminRole as { role?: string | null }).role
+      if (!isAdminRole(role) || !canAccessSection(role, enforced)) {
+        if (pathname.startsWith("/api/")) {
+          return NextResponse.json(
+            { error: "Accès section refusé" },
+            { status: 403, headers: { "Cache-Control": PRIVATE_NO_STORE } },
+          )
+        }
+        const url = request.nextUrl.clone()
+        url.pathname = "/admin"
+        url.search = ""
+        const res = NextResponse.redirect(url)
+        res.headers.set("Cache-Control", PRIVATE_NO_STORE)
+        return res
+      }
     }
 
     return response
