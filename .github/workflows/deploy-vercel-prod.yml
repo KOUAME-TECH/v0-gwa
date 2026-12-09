@@ -11,6 +11,11 @@ on:
         description: "SHA complet (40 caractères hexadécimaux) présent dans l'historique de main"
         required: true
         type: string
+      migrations_requises_appliquees:
+        description: "Je confirme que les migrations requises par ce SHA sont appliquées en prod"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,10 +31,11 @@ jobs:
     environment: production
     timeout-minutes: 30
     env:
-      # L'entrée n'est jamais interpolée dans un script : elle passe par une variable d'env.
+      # Les entrées ne sont jamais interpolées dans un script : elles passent par des variables d'env.
       INPUT_SHA: ${{ inputs.sha }}
+      INPUT_MIGRATIONS_OK: ${{ inputs.migrations_requises_appliquees }}
     steps:
-      - name: Valider le SHA et la référence du workflow
+      - name: Valider les entrées et la référence du workflow
         id: validate
         shell: bash
         run: |
@@ -42,6 +48,10 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
             echo "::error::Ce workflow doit être lancé depuis la branche main (référence utilisée : $GITHUB_REF)."
+            exit 1
+          fi
+          if [[ "$INPUT_MIGRATIONS_OK" != "true" ]]; then
+            echo "::error::Case « migrations requises appliquées » non cochée : déploiement refusé."
             exit 1
           fi
 
@@ -113,6 +123,9 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          # Release Sentry = SHA déployé. Sans cela, le plugin Sentry prend GITHUB_SHA
+          # (tête de main au lancement), qui diffère du SHA déployé en cas de retour arrière.
+          SENTRY_RELEASE: ${{ steps.validate.outputs.sha }}
         run: |
           set -euo pipefail
           vercel build --prod --token "$VERCEL_TOKEN"
@@ -124,53 +137,97 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SENTRY_RELEASE: ${{ steps.validate.outputs.sha }}
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/vercel-deploy.log"
-          if ! vercel deploy --prebuilt --prod --token "$VERCEL_TOKEN" > "$log" 2>&1; then
+          out="$RUNNER_TEMP/vercel-deploy.json"
+          if ! vercel deploy --prebuilt --prod --json --token "$VERCEL_TOKEN" > "$out" 2> "$RUNNER_TEMP/vercel-deploy.err"; then
             echo "::error::vercel deploy a échoué."
             exit 1
           fi
-          # La CLI écrit l'étiquette « Production <url> » sur stderr : le log fusionne les deux flux.
-          clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
-          url="$(printf '%s\n' "$clean" | grep -E '^[[:space:]]*Production[[:space:]]+https://' \
-            | grep -Eo 'https://[A-Za-z0-9.-]+\.vercel\.app' | tail -n1 || true)"
-          if [[ -z "$url" ]]; then
-            url="$(printf '%s\n' "$clean" | grep -Eo 'https://[A-Za-z0-9-]+\.vercel\.app' | tail -n1 || true)"
+          if ! jq -e 'type == "object"' "$out" > /dev/null 2>&1; then
+            echo "::error::La sortie de vercel deploy --json n'est pas un objet JSON."
+            exit 1
           fi
-          if [[ -z "$url" ]]; then
-            echo "::error::URL du déploiement introuvable dans la sortie de vercel deploy."
+          # CLI 59.26.0 : sortie plate {id, url, ...} ; en mode non interactif « agent »,
+          # sortie enveloppée {status, deployment: {id, url, ...}}. On lit les deux formes.
+          url="$(jq -r '(.deployment.url // .url // empty) | tostring' "$out")"
+          id="$(jq -r '(.deployment.id // .id // empty) | tostring' "$out")"
+          status="$(jq -r '(.status // empty) | tostring' "$out")"
+          if [[ -n "$status" && "$status" != "ok" ]]; then
+            echo "::error::vercel deploy --json signale le statut « $status »."
+            exit 1
+          fi
+          if [[ -z "$url" || -z "$id" ]]; then
+            echo "::error::URL ou ID du déploiement absent de la sortie JSON de vercel deploy (url=${url:-vide}, id=${id:-vide})."
+            exit 1
+          fi
+          if [[ ! "$url" =~ ^https://[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::URL de déploiement inattendue."
+            exit 1
+          fi
+          if [[ ! "$id" =~ ^dpl_[A-Za-z0-9]+$ ]]; then
+            echo "::error::ID de déploiement inattendu."
             exit 1
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
-      - name: Récupérer l'ID du déploiement et publier le résumé
+      - name: Publier le résumé
         shell: bash
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+          DEPLOY_ID: ${{ steps.deploy.outputs.id }}
           SHA: ${{ steps.validate.outputs.sha }}
         run: |
           set -euo pipefail
-          inspect_json="$RUNNER_TEMP/vercel-inspect.json"
-          id=""
           state=""
+          inspect_json="$RUNNER_TEMP/vercel-inspect.json"
           if vercel inspect "$DEPLOY_URL" --json --token "$VERCEL_TOKEN" > "$inspect_json" 2> "$RUNNER_TEMP/vercel-inspect.err"; then
-            id="$(jq -r '.id // empty' "$inspect_json")"
-            state="$(jq -r '.readyState // empty' "$inspect_json")"
+            state="$(jq -r '(.readyState // empty) | tostring' "$inspect_json" 2>/dev/null || true)"
           fi
-          [[ "$id" =~ ^dpl_[A-Za-z0-9]+$ ]] || id="indisponible (vercel inspect a échoué ou format inattendu)"
+          # Migrations présentes dans le SHA déployé (scripts/schema/NNN[a-z]_*.sql, hors rollback).
+          mapfile -t migrations < <(git ls-tree --name-only HEAD -- scripts/schema/ \
+            | grep -E '^scripts/schema/[0-9]{3}[a-z]?_[^/]+\.sql$' \
+            | grep -v -E '\.rollback\.sql$' \
+            | sort)
+          recent=()
+          for m in "${migrations[@]}"; do
+            n="$(basename "$m")"; n="${n:0:3}"
+            if (( 10#$n >= 90 )); then recent+=("$m"); fi
+          done
           {
             echo "## Déploiement production Vercel"
             echo
             echo "| Élément | Valeur |"
             echo "|---|---|"
             echo "| SHA déployé | \`$SHA\` |"
+            echo "| Release Sentry | \`$SHA\` |"
             echo "| URL du déploiement | $DEPLOY_URL |"
-            echo "| ID du déploiement | \`$id\` |"
+            echo "| ID du déploiement | \`$DEPLOY_ID\` |"
             echo "| État (inspect) | ${state:-inconnu} |"
+            echo "| Migrations requises appliquées (confirmé) | oui |"
             echo "| Lancé par | @$GITHUB_ACTOR |"
             echo "| Run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID |"
+            echo
+            echo "### Migrations présentes au SHA déployé (\`scripts/schema/\`)"
+            echo
+            echo "À comparer avec le registre des migrations en prod. Présence dans le code ≠ appliquée en base."
+            echo
+            echo "**À partir de 090 (${#recent[@]}) :**"
+            echo
+            if (( ${#recent[@]} == 0 )); then
+              echo "- aucune"
+            else
+              for m in "${recent[@]}"; do echo "- \`$m\`"; done
+            fi
+            echo
+            echo "<details><summary>Toutes les migrations (${#migrations[@]})</summary>"
+            echo
+            for m in "${migrations[@]}"; do echo "- \`$m\`"; done
+            echo
+            echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
