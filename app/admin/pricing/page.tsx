@@ -177,6 +177,7 @@ export default function AdminPricingPage() {
   const [loaded, setLoaded] = useState(false)
   const [basket, setBasket] = useState(100_000)
   const [zeroLossSim, setZeroLossSim] = useState(false)
+  const [canSimulateZeroLoss, setCanSimulateZeroLoss] = useState(false)
   const [error, setError] = useState("")
 
   const load = useCallback(async () => {
@@ -192,12 +193,17 @@ export default function AdminPricingPage() {
     setAudit(data.audit || [])
     setParamAudit(data.param_audit || [])
     if (data.platform) setPlatform(data.platform)
+    // Fail-closed : la case n'apparaît que si le serveur confirme le rôle super_admin.
+    setCanSimulateZeroLoss(data.can_simulate_zero_loss === true)
     setLoaded(true)
   }, [])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  const payoutMissing = platform.payoutFeeCost == null
+  const zeroLossActive = zeroLossSim && canSimulateZeroLoss && !payoutMissing
 
   const groups = useMemo(() => {
     return (["producer", "cooperative"] as PricingTarget[]).map((target) => ({
@@ -268,10 +274,22 @@ export default function AdminPricingPage() {
         <Button variant="secondary" onClick={saveSettings}>
           Enregistrer les paramètres du simulateur
         </Button>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={zeroLossSim} onChange={(e) => setZeroLossSim(e.target.checked)} />
-          Simuler la règle zéro perte (simulation seulement : aucun prix réel n'est modifié)
-        </label>
+        {canSimulateZeroLoss ? (
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={zeroLossSim}
+              disabled={payoutMissing}
+              onChange={(e) => setZeroLossSim(e.target.checked)}
+            />
+            Simuler la règle zéro perte (simulation seulement : aucun prix réel n'est modifié)
+          </label>
+        ) : null}
+        {canSimulateZeroLoss && payoutMissing ? (
+          <p role="alert" className="text-sm text-red-700">
+            Simulation zéro perte impossible : la clé payout_fee_cost est absente de platform_settings (aucun repli à 0 n'est appliqué).
+          </p>
+        ) : null}
         {loaded ? <MarginSimulatorTables
           plans={plans}
           aggregator={{
@@ -281,12 +299,12 @@ export default function AdminPricingPage() {
           }}
           platform={{
             ...platform,
-            zeroLoss: zeroLossSim
+            zeroLoss: zeroLossActive
               ? {
                   enabled: true,
                   aggregatorRate: Number(settings.aggregator_rate),
                   aggregatorFixed: Number(settings.aggregator_fixed),
-                  payoutFeeCost: Number(platform.payoutFeeCost ?? 0),
+                  payoutFeeCost: Number(platform.payoutFeeCost),
                 }
               : null,
           }}
