@@ -15,6 +15,18 @@
 --  * Journal minimal : request_id, pseudo_id, origine, code motif neutre, décision, réviseurs, dates.
 --    Aucune PII, aucun KYC. TODO(Juridique) : troncature de audit_logs.ip_address à 12 mois.
 --
+-- Révision après revue QA du 09/12 (PR #90 @63dcfca, NO-GO) :
+--  * Connexion réellement coupée : ban GoTrue (API) PUIS gwa_revoke_user_sessions (auth.sessions et
+--    refresh tokens supprimés). Access token encore valide : écritures refusées par les policies
+--    RESTRICTIVE de products (gwa_current_member_blocked) et par le garde applicatif.
+--  * Réactivation : gwa_restore_profile (puis levée du ban par l'API).
+--  * subscription_requests compte comme écriture (jamais effacée par la purge).
+--  * Pré-contrôle gwa_profile_purge_fk_blockers : refus clair LINKED_DATA_PRESENT au lieu d'un 502.
+--  * Origine « user » (14 j) réservée au titulaire lui-même ; un administrateur obtient 30 j.
+--  * Approbation valable 7 jours (gwa_deletion_approval_valid_days), statut « expired » ensuite.
+--  * service_role : SELECT / INSERT / UPDATE seulement sur les nouvelles tables.
+--  * Aucune modification de FK prod dans 093.
+--
 -- HORS fenêtre 090+091. Tant que 093 n'est pas appliquée, le code reste inerte
 -- (drapeau feature_flags.profile_deletion éteint + détection du schéma → 503).
 -- 093 crée la ligne de drapeau ÉTEINTE ; l'activation est une décision séparée
@@ -94,7 +106,7 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_requests (
   target_user_id uuid,
   kind text NOT NULL CHECK (kind IN ('soft', 'hard')),
   status text NOT NULL DEFAULT 'pending'
-    CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'cancelled')),
+    CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'cancelled', 'expired')),
   origin text NOT NULL DEFAULT 'gwa' CHECK (origin IN ('gwa', 'user')),
   reason_code text NOT NULL
     CHECK (reason_code IN ('fake_profile', 'duplicate_account', 'fraud_suspected', 'abuse', 'user_request', 'legal_request', 'other')),
@@ -115,7 +127,11 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_requests (
   CONSTRAINT profile_deletion_requests_distinct_approver
     CHECK (approved_by IS NULL OR approved_by <> initiated_by),
   CONSTRAINT profile_deletion_requests_distinct_rejecter
-    CHECK (rejected_by IS NULL OR rejected_by <> initiated_by)
+    CHECK (rejected_by IS NULL OR rejected_by <> initiated_by),
+  -- Origine « user » (grâce 14 j) : seulement si la demande vient du titulaire lui-même
+  -- (initiateur = cible). Un administrateur ne peut pas la choisir (QA P2, 30 j sinon).
+  CONSTRAINT profile_deletion_requests_user_origin_self
+    CHECK (origin <> 'user' OR target_user_id IS NULL OR initiated_by = target_user_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_profile_deletion_requests_target
@@ -127,8 +143,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_profile_deletion_requests_open_hard
   WHERE kind = 'hard' AND status IN ('pending', 'approved');
 
 ALTER TABLE public.profile_deletion_requests ENABLE ROW LEVEL SECURITY;
--- Aucune policy : seul service_role (BYPASSRLS) lit et écrit.
-REVOKE ALL ON TABLE public.profile_deletion_requests FROM PUBLIC, anon, authenticated;
+-- Aucune policy : seul service_role (BYPASSRLS) lit et écrit. Les default privileges prod
+-- donnent ALL à service_role : on retire DELETE / TRUNCATE / REFERENCES / TRIGGER (journal
+-- jamais effacé par l'application ; la purge du journal après 5 ans est un job supervisé).
+REVOKE ALL ON TABLE public.profile_deletion_requests FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.profile_deletion_requests TO service_role;
 
 -- 3 bis. Gels manuels (plainte, réquisition, ARTCI, contrôle fiscal) : bloquent la purge.
@@ -145,7 +163,7 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_holds (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_profile_deletion_holds_active
   ON public.profile_deletion_holds (target_user_id, hold_type) WHERE released_at IS NULL;
 ALTER TABLE public.profile_deletion_holds ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON TABLE public.profile_deletion_holds FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE public.profile_deletion_holds FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.profile_deletion_holds TO service_role;
 
 -- 4. Paramètres de conservation (avis Juridique du 09/12/2026 — À VALIDER expert-comptable/avocat).
@@ -157,6 +175,15 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = public, pg_temp
 AS $$ SELECT CASE WHEN p_origin = 'user' THEN 14 ELSE 30 END $$;
+
+-- Validité d'une approbation de purge : 7 jours après approved_at (QA P2). Au-delà, la demande
+-- passe « expired » et il faut une nouvelle demande (nouvelle revue à quatre yeux).
+CREATE OR REPLACE FUNCTION public.gwa_deletion_approval_valid_days()
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public, pg_temp
+AS $$ SELECT 7 $$;
 
 CREATE OR REPLACE FUNCTION public.gwa_accounting_retention_until(p_entry_year integer)
 RETURNS date
@@ -178,7 +205,9 @@ AS $$
     OR EXISTS (SELECT 1 FROM public.financial_ledger fl WHERE fl.actor = p_user_id)
     OR EXISTS (SELECT 1 FROM public.invoices i WHERE i.buyer_id = p_user_id OR i.seller_id = p_user_id)
     OR EXISTS (SELECT 1 FROM public.withdrawal_requests w WHERE w.user_id = p_user_id)
-    OR EXISTS (SELECT 1 FROM public.factoring_requests f WHERE f.requester_id = p_user_id);
+    OR EXISTS (SELECT 1 FROM public.factoring_requests f WHERE f.requester_id = p_user_id)
+    -- Demandes d'abonnement (amount_fcfa, FK user_id CASCADE) : jamais effacées par la purge (QA P1).
+    OR EXISTS (SELECT 1 FROM public.subscription_requests s WHERE s.user_id = p_user_id);
 $$;
 -- escrow_transactions n'a pas de colonne utilisateur : chaque tranche est liée
 -- à une commande, déjà couverte par orders.
@@ -196,6 +225,7 @@ AS $$
     UNION ALL SELECT extract(year FROM i.created_at) FROM public.invoices i WHERE i.buyer_id = p_user_id OR i.seller_id = p_user_id
     UNION ALL SELECT extract(year FROM w.created_at) FROM public.withdrawal_requests w WHERE w.user_id = p_user_id
     UNION ALL SELECT extract(year FROM f.created_at) FROM public.factoring_requests f WHERE f.requester_id = p_user_id
+    UNION ALL SELECT extract(year FROM s.created_at) FROM public.subscription_requests s WHERE s.user_id = p_user_id
   ) t;
 $$;
 
@@ -235,7 +265,56 @@ AS $$
   ], NULL);
 $$;
 
+-- 5 bis-2. Pré-contrôle des clés étrangères bloquantes (QA P1) : toute FK NO ACTION / RESTRICT
+--          vers profiles ou auth.users qui pointe sur la cible ferait échouer deleteUser (502
+--          réessayable sans fin). Liste lue dans le catalogue au moment de l'appel (suit les
+--          futures migrations). Renvoie des noms « table.colonne » (aucune donnée personnelle).
+--          La propre ligne profiles de la cible est exclue (elle part avec la purge).
+--          Stratégie future (anonymisation / tombstone) : note de conception, hors 093.
+CREATE OR REPLACE FUNCTION public.gwa_profile_purge_fk_blockers(p_user_id uuid)
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r record;
+  v_found boolean;
+  v_out text[] := ARRAY[]::text[];
+BEGIN
+  FOR r IN
+    SELECT c.conrelid::regclass AS tbl, a.attname AS col,
+           (c.conrelid = 'public.profiles'::regclass) AS is_profiles
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+    WHERE c.contype = 'f'
+      AND array_length(c.conkey, 1) = 1
+      AND c.confdeltype IN ('a', 'r')
+      AND c.confrelid IN ('public.profiles'::regclass, 'auth.users'::regclass)
+      AND c.connamespace <> 'auth'::regnamespace
+    ORDER BY 1, 2
+  LOOP
+    IF r.is_profiles THEN
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %I = $1 AND id <> $1)', r.tbl, r.col)
+        INTO v_found USING p_user_id;
+    ELSE
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE %I = $1)', r.tbl, r.col)
+        INTO v_found USING p_user_id;
+    END IF;
+    IF v_found THEN
+      v_out := v_out || (r.tbl::text || '.' || r.col::text);
+    END IF;
+  END LOOP;
+  RETURN v_out;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.gwa_deletion_grace_days(text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.gwa_deletion_approval_valid_days() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.gwa_profile_purge_fk_blockers(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_deletion_approval_valid_days() TO service_role;
+GRANT EXECUTE ON FUNCTION public.gwa_profile_purge_fk_blockers(uuid) TO service_role;
 REVOKE ALL ON FUNCTION public.gwa_accounting_retention_until(integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.gwa_profile_has_accounting(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.gwa_profile_accounting_retention_until(uuid) FROM PUBLIC, anon, authenticated;
@@ -267,8 +346,13 @@ BEGIN
      ('fake_profile', 'duplicate_account', 'fraud_suspected', 'abuse', 'user_request', 'legal_request', 'other') THEN
     RAISE EXCEPTION 'REASON_CODE_INVALID';
   END IF;
-  IF p_origin NOT IN ('gwa', 'user') THEN
+  IF p_origin IS NULL OR p_origin NOT IN ('gwa', 'user') THEN
     RAISE EXCEPTION 'ORIGIN_INVALID';
+  END IF;
+  -- Grâce réduite (14 j) seulement si le titulaire demande lui-même (source « user ») :
+  -- un administrateur ne peut pas la choisir pour un tiers (QA P2).
+  IF p_origin = 'user' AND p_actor IS DISTINCT FROM p_target THEN
+    RAISE EXCEPTION 'USER_ORIGIN_REQUIRES_SELF';
   END IF;
 
   UPDATE public.profiles
@@ -319,14 +403,115 @@ BEGIN
       attempt_count = attempt_count + 1,
       last_attempt_at = now(),
       last_error = NULL
-  WHERE id = p_request AND kind = 'hard' AND status IN ('approved', 'executed');
+  WHERE id = p_request AND kind = 'hard'
+    AND (status = 'executed'
+         OR (status = 'approved'
+             AND approved_at >= now() - make_interval(days => public.gwa_deletion_approval_valid_days())));
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'REQUEST_NOT_FOUND';
+    RAISE EXCEPTION 'REQUEST_NOT_FOUND_OR_APPROVAL_EXPIRED';
   END IF;
 END;
 $$;
 REVOKE ALL ON FUNCTION public.gwa_mark_deletion_executed(uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.gwa_mark_deletion_executed(uuid) TO service_role;
+
+-- 5 quinquies. Révocation des sessions (QA P1) : le ban GoTrue n'efface ni auth.sessions ni les
+--              refresh tokens. Supprime les sessions de la cible (refresh tokens en cascade,
+--              FK refresh_tokens.session_id ON DELETE CASCADE) et les refresh tokens sans session.
+--              Les access tokens déjà émis restent valides jusqu'à leur expiration (JWT) : les
+--              écritures sont alors refusées par gwa_current_member_blocked (RLS products) et par
+--              le garde applicatif des routes membres. Appelée par l'API APRÈS le ban (aucune
+--              reconnexion possible entre les deux). Idempotente. Retourne le nombre de sessions.
+CREATE OR REPLACE FUNCTION public.gwa_revoke_user_sessions(p_user uuid)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  IF p_user IS NULL THEN
+    RAISE EXCEPTION 'USER_REQUIRED';
+  END IF;
+  DELETE FROM auth.refresh_tokens WHERE user_id = p_user::text;
+  DELETE FROM auth.sessions WHERE user_id = p_user;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_revoke_user_sessions(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_revoke_user_sessions(uuid) TO service_role;
+
+-- 5 sexies. Réactivation (erreur ou contestation pendant la grâce) : efface la suppression logique,
+--           lève la suspension, annule toute purge ouverte (pending / approved). Les annonces restent
+--           en pause (le vendeur les republie). Le ban auth est levé par l'API APRÈS cet appel.
+--           Idempotente. Refusée si le profil n'existe plus (purge exécutée).
+CREATE OR REPLACE FUNCTION public.gwa_restore_profile(p_target uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  UPDATE public.profiles
+  SET deleted_at = NULL,
+      deleted_by = NULL,
+      deletion_reason = NULL,
+      moderation_flag = NULL,
+      is_suspended = false,
+      suspended_reason = NULL,
+      suspended_at = NULL,
+      suspended_by = NULL,
+      updated_at = now()
+  WHERE id = p_target;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'PROFILE_NOT_FOUND';
+  END IF;
+  UPDATE public.profile_deletion_requests
+  SET status = 'cancelled',
+      last_error = 'PROFILE_RESTORED',
+      last_attempt_at = now()
+  WHERE target_user_id = p_target AND kind = 'hard' AND status IN ('pending', 'approved');
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_restore_profile(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_restore_profile(uuid) TO service_role;
+
+-- 5 septies. Garde central des écritures membres (QA P1) : un profil supprimé logiquement ou
+--            suspendu ne peut plus écrire ses annonces, même avec un access token encore valide.
+--            Fonction sans argument (statut de l'appelant seulement : aucune fuite sur un tiers).
+CREATE OR REPLACE FUNCTION public.gwa_current_member_blocked()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT COALESCE((
+    SELECT p.deleted_at IS NOT NULL OR COALESCE(p.is_suspended, false)
+    FROM public.profiles p
+    WHERE p.id = auth.uid()
+  ), false);
+$$;
+REVOKE ALL ON FUNCTION public.gwa_current_member_blocked() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.gwa_current_member_blocked() TO authenticated, service_role;
+
+-- Policies RESTRICTIVE (combinées en ET avec les policies existantes products_*_own) :
+-- INSERT / UPDATE / DELETE refusés à un membre bloqué. La lecture n'est pas modifiée.
+DROP POLICY IF EXISTS products_block_deleted_member_insert ON public.products;
+CREATE POLICY products_block_deleted_member_insert ON public.products
+  AS RESTRICTIVE FOR INSERT TO authenticated
+  WITH CHECK (NOT public.gwa_current_member_blocked());
+DROP POLICY IF EXISTS products_block_deleted_member_update ON public.products;
+CREATE POLICY products_block_deleted_member_update ON public.products
+  AS RESTRICTIVE FOR UPDATE TO authenticated
+  USING (NOT public.gwa_current_member_blocked())
+  WITH CHECK (NOT public.gwa_current_member_blocked());
+DROP POLICY IF EXISTS products_block_deleted_member_delete ON public.products;
+CREATE POLICY products_block_deleted_member_delete ON public.products
+  AS RESTRICTIVE FOR DELETE TO authenticated
+  USING (NOT public.gwa_current_member_blocked());
 
 -- 6. Drapeau, créé ÉTEINT. Jamais réactivé par une réapplication.
 INSERT INTO public.feature_flags (name, is_active_public, is_active_beta, description)
