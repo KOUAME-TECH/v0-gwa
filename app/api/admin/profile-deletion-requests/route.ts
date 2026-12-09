@@ -3,6 +3,7 @@ import { requireAdmin } from "@/lib/auth/require-admin"
 import { canPerformAdminAction } from "@/lib/auth/admin-permissions"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import {
+  APPROVAL_VALID_DAYS,
   PROFILE_DELETION_RETENTION,
   assertDistinctApprover,
   canApproveProfileDeletion,
@@ -23,6 +24,12 @@ function json(body: Record<string, unknown>, status = 200) {
 
 const REQUEST_COLUMNS =
   "id, target_user_id, kind, status, initiated_by, initiated_at, approved_by, approved_at, pseudo_id, origin, reason_code, grace_until, attempt_count, last_error, last_attempt_at"
+
+/** Fin de grâce non atteinte (fail-closed : date absente ou illisible = non atteinte). */
+function graceActive(graceUntil: string | null | undefined): boolean {
+  const t = graceUntil ? Date.parse(graceUntil) : Number.NaN
+  return !Number.isFinite(t) || t > Date.now()
+}
 
 async function approverGate() {
   const gate = await requireAdmin()
@@ -70,6 +77,7 @@ export async function GET() {
         can_decide: r.initiated_by !== g.gate.user.id,
       })),
       retention: PROFILE_DELETION_RETENTION,
+      approval_valid_days: APPROVAL_VALID_DAYS,
     })
   } catch (err) {
     console.error("[api/admin/profile-deletion-requests GET]", err instanceof Error ? err.message.slice(0, 80) : "error")
@@ -82,6 +90,8 @@ export async function GET() {
  * { action: "approve_hard_delete", requestId } → purge (compte auth + profil), réessayable ;
  * { action: "reject_hard_delete", requestId, reason_code } → refus.
  * Approbateur ≠ initiateur (contrôle API + contrainte SQL 093).
+ * Approbation possible seulement après la fin de la grâce ; elle vaut 7 jours (puis « expired »).
+ * Journal écrit AVANT chaque décision (fail-closed).
  */
 export async function POST(request: NextRequest) {
   try {
@@ -111,6 +121,18 @@ export async function POST(request: NextRequest) {
       if (req.status !== "pending" && req.status !== "approved") {
         return json({ error: "Cette demande n'est plus en cours." }, 409)
       }
+      // Journal AVANT la décision (fail-closed, QA P2).
+      if (
+        !(await writeDeletionAudit(admin, {
+          action: "reject_hard_delete",
+          actor,
+          target: req.target_user_id,
+          reason_code: body.reason_code,
+          metadata: { request_id: req.id, pseudo_id: req.pseudo_id ?? null },
+        }))
+      ) {
+        return json({ error: "Journalisation impossible : action annulée." }, 503)
+      }
       const { data: upd, error: upError } = await admin
         .from("profile_deletion_requests")
         .update({
@@ -124,24 +146,25 @@ export async function POST(request: NextRequest) {
         .select("id")
       if (upError) return json({ error: "Mise à jour impossible" }, 500)
       if (!upd?.length) return json({ error: "Cette demande a changé entre-temps." }, 409)
-      await writeDeletionAudit(admin, {
-        action: "reject_hard_delete",
-        actor,
-        target: req.target_user_id,
-        reason_code: body.reason_code,
-        metadata: { request_id: req.id, pseudo_id: req.pseudo_id ?? null },
-      })
       return json({ ok: true, message: "Demande de purge refusée." })
     }
 
     // approve_hard_delete : pending → approved (prise atomique), ou reprise d'un approved non exécuté.
     if (req.status === "pending") {
+      // Pas d'approbation pendant la grâce : rien n'est pris, aucune tentative comptée.
+      if (graceActive(req.grace_until)) {
+        const until = req.grace_until ? String(req.grace_until).slice(0, 10) : "inconnue"
+        return json(
+          { error: `Délai de grâce en cours : approbation possible à partir du ${until}.`, code: "GRACE_PERIOD_ACTIVE", retryable: true, requestId: req.id },
+          409,
+        )
+      }
       if (!(await writeDeletionAudit(admin, { action: "approve_hard_delete", actor, target: req.target_user_id, metadata: { request_id: req.id, pseudo_id: req.pseudo_id ?? null } }))) {
         return json({ error: "Journalisation impossible : action annulée." }, 503)
       }
       const { data: claimed, error: claimError } = await admin
         .from("profile_deletion_requests")
-        .update({ status: "approved", approved_by: actor, approved_at: new Date().toISOString() })
+        .update({ status: "approved", approved_by: actor, approved_at: new Date().toISOString(), last_error: null })
         .eq("id", req.id)
         .eq("status", "pending")
         .select("id")
@@ -149,6 +172,7 @@ export async function POST(request: NextRequest) {
       if (!claimed?.length) return json({ error: "Cette demande a changé entre-temps." }, 409)
       req.status = "approved"
       req.approved_by = actor
+      req.approved_at = new Date().toISOString()
     } else if (req.status !== "approved") {
       return json({ error: "Cette demande n'est plus en cours." }, 409)
     }

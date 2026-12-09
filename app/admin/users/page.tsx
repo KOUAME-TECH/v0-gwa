@@ -198,16 +198,24 @@ export default function AdminUsersPage() {
   const handleUnsuspendUser = async (user: User) => {
     setActionLoading(true)
 
-    const res = await fetch(`/api/admin/users/${user.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "unsuspend" }),
-    })
+    // Profil supprimé logiquement : « restore_profile » (lève suppression, suspension et ban).
+    const restoring = !!user.deleted_at
+    const res = restoring
+      ? await fetch(`/api/admin/users/${user.id}/deletion`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "restore_profile" }),
+        })
+      : await fetch(`/api/admin/users/${user.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "unsuspend" }),
+        })
 
     if (res.ok) {
       setUsers(users.map(u =>
         u.id === user.id
-          ? { ...u, is_suspended: false, suspended_reason: undefined }
+          ? { ...u, is_suspended: false, suspended_reason: undefined, deleted_at: null, moderation_flag: restoring ? null : u.moderation_flag }
           : u
       ))
     }
@@ -561,7 +569,7 @@ export default function AdminUsersPage() {
                                     }}
                                   >
                                     <Trash2 className="h-4 w-4 mr-2" />
-                                    Supprimer (anonymiser)
+                                    Supprimer (retrait immédiat)
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     className="text-destructive"

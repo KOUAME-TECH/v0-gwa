@@ -3,17 +3,20 @@ import { requireAdminSection } from "@/lib/auth/require-admin"
 import { canPerformAdminAction } from "@/lib/auth/admin-permissions"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import {
+  RESTORE_MESSAGE,
   SOFT_DELETE_MESSAGE,
   canInitiateProfileDeletion,
   initiateDeletionBodySchema,
-  originForReason,
+  originForAdminRequest,
 } from "@/lib/admin/profile-deletion"
 import {
-  LOGIN_BAN_DURATION,
   NO_STORE,
+  blockLoginAndRevokeSessions,
+  liftLoginBan,
   profileDeletionAvailability,
   profileDeletionUnavailableResponse,
   writeDeletionAudit,
+  type AuthAdmin,
 } from "@/lib/admin/profile-deletion-server"
 
 type Ctx = { params: Promise<{ id: string }> }
@@ -26,8 +29,10 @@ function json(body: Record<string, unknown>, status = 200) {
 
 /**
  * POST /api/admin/users/[id]/deletion — section Utilisateurs (super_admin | support).
- * Actions : mark_fake_profile, soft_delete (suppression logique immédiate, sans anonymisation), request_hard_delete, place_hold / release_hold (super_admin)
+ * Actions : mark_fake_profile, soft_delete (suppression logique immédiate, sans anonymisation), request_hard_delete,
+ * restore_profile (réactivation : suppression logique, suspension et ban levés), place_hold / release_hold (super_admin)
  * (demande de purge soumise à un second administrateur, voir /api/admin/profile-deletion-requests).
+ * Toute action est journalisée AVANT d'être faite (fail-closed : audit impossible → 503, rien n'est fait).
  * Inerte tant que le drapeau profile_deletion est éteint ou que 093 n'est pas appliquée (503).
  */
 export async function POST(request: NextRequest, context: Ctx) {
@@ -86,8 +91,34 @@ export async function POST(request: NextRequest, context: Ctx) {
       return json({ ok: true, message: "Gel levé." })
     }
 
+    const authAdmin = gate.admin.auth.admin as AuthAdmin
+
+    if (body.action === "restore_profile") {
+      if (!canPerformAdminAction(role, "restore_profile")) return json({ error: "Accès refusé" }, 403)
+      if (!(await writeDeletionAudit(gate.admin, { action: "restore_profile", actor, target: targetId }))) {
+        return json({ error: "Journalisation impossible : action annulée." }, 503)
+      }
+      // 1. Base (idempotent) : suppression logique et suspension levées, purge ouverte annulée.
+      const { error: restoreError } = await gate.admin.rpc("gwa_restore_profile", { p_target: targetId })
+      if (restoreError) {
+        if (/PROFILE_NOT_FOUND/.test(String(restoreError.message || ""))) return json({ error: "Profil introuvable (déjà purgé ?)" }, 404)
+        return json({ error: "Réactivation impossible" }, 500)
+      }
+      // 2. PUIS levée du ban : en cas d'échec le compte reste bloqué (sûr) et l'appel est rejouable.
+      const unban = await liftLoginBan(authAdmin, targetId)
+      if (!unban.ok) {
+        console.error("[admin/users deletion] unban")
+        return json({ error: "Profil réactivé, mais la connexion n'est pas encore rétablie : réessayez.", code: unban.code, retryable: true }, 502)
+      }
+      return json({ ok: true, message: RESTORE_MESSAGE })
+    }
+
     if (body.action === "mark_fake_profile") {
       if (!canPerformAdminAction(role, "mark_fake_profile")) return json({ error: "Accès refusé" }, 403)
+      // Journal AVANT l'action (fail-closed, QA P2).
+      if (!(await writeDeletionAudit(gate.admin, { action: "mark_fake_profile", actor, target: targetId, reason_code: body.reason_code }))) {
+        return json({ error: "Journalisation impossible : action annulée." }, 503)
+      }
       const { data, error } = await gate.admin
         .from("profiles")
         .update({ moderation_flag: "fake_profile", updated_at: new Date().toISOString() })
@@ -96,13 +127,13 @@ export async function POST(request: NextRequest, context: Ctx) {
         .select("id")
       if (error) return json({ error: "Mise à jour impossible" }, 500)
       if (!data?.length) return json({ error: "Profil introuvable ou déjà supprimé" }, 404)
-      await writeDeletionAudit(gate.admin, { action: "mark_fake_profile", actor, target: targetId, reason_code: body.reason_code })
       return json({ ok: true })
     }
 
     const required = body.action === "soft_delete" ? "soft_delete_profile" : "request_hard_delete"
     if (!canPerformAdminAction(role, required)) return json({ error: "Accès refusé" }, 403)
-    const origin = originForReason(body.reason_code)
+    // Toujours « gwa » (30 j) depuis le back-office, même pour le motif user_request (QA P2).
+    const origin = originForAdminRequest()
 
     // Journal avant l'action (fail-closed).
     if (!(await writeDeletionAudit(gate.admin, { action: body.action, actor, target: targetId, reason_code: body.reason_code, metadata: { origin } }))) {
@@ -119,12 +150,12 @@ export async function POST(request: NextRequest, context: Ctx) {
       if (/PROFILE_NOT_FOUND/.test(String(softError.message || ""))) return json({ error: "Profil introuvable" }, 404)
       return json({ error: "Suppression logique impossible" }, 500)
     }
-    // Connexion bloquée (ban auth). Échec = réponse 502 réessayable : l'étape SQL est idempotente.
-    const banner = gate.admin.auth.admin as { updateUserById?: (id: string, a: { ban_duration: string }) => Promise<{ error: unknown }> }
-    const ban = banner.updateUserById ? await banner.updateUserById(targetId, { ban_duration: LOGIN_BAN_DURATION }) : { error: new Error("ban indisponible") }
-    if (ban.error) {
-      console.error("[admin/users deletion] ban")
-      return json({ error: "Profil retiré, mais le blocage de connexion a échoué : réessayez.", code: "LOGIN_BAN_FAILED", retryable: true }, 502)
+    // Connexion coupée : ban auth PUIS révocation des sessions et refresh tokens (QA P1).
+    // Échec = 502 réessayable : l'étape SQL est idempotente.
+    const blocked = await blockLoginAndRevokeSessions(gate.admin, authAdmin, targetId)
+    if (!blocked.ok) {
+      console.error("[admin/users deletion]", blocked.code)
+      return json({ error: "Profil retiré, mais la coupure de connexion a échoué : réessayez.", code: blocked.code, retryable: true }, 502)
     }
 
     if (body.action === "soft_delete") {
