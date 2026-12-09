@@ -2,13 +2,19 @@ import "server-only"
 import { NextResponse } from "next/server"
 import { getFeatureFlag } from "@/lib/feature-flags/server"
 import {
+  APPROVAL_EXPIRED_MESSAGE,
   HARD_DELETE_BLOCKED_MESSAGE,
+  LINKED_DATA_PRESENT_MESSAGE,
+  MAX_ATTEMPTS_MESSAGE,
+  MAX_PURGE_ATTEMPTS,
   PROFILE_DELETION_DISABLED_MESSAGE,
   PROFILE_DELETION_FLAG,
   PURGE_BLOCKER_MESSAGES,
+  deletionAuditSeverity,
+  isApprovalExpired,
 } from "@/lib/admin/profile-deletion"
 
-/* eslint-disable @typescript-eslint/no-explicit-any -- client Supabase service_role, chaînes PostgREST dynamiques */
+// Client Supabase service_role : chaînes PostgREST dynamiques.
 type Admin = any
 
 export const NO_STORE = { "Cache-Control": "private, no-store" } as const
@@ -113,7 +119,8 @@ export async function writeDeletionAudit(
       target_type: "profile",
       // Journal minimal : codes et identifiants techniques seulement (ni PII, ni KYC, ni texte libre).
       metadata: { ...(input.reason_code ? { reason_code: input.reason_code } : {}), ...(input.metadata || {}) },
-      severity: "high",
+      // audit_logs_severity_check (prod) : info | warning | critical uniquement.
+      severity: deletionAuditSeverity(input.action),
     })
     if (error) {
       console.error("[profile-deletion audit]", String(error.code || error.message || "").slice(0, 60))
@@ -135,12 +142,13 @@ export type DeletionRequestRow = {
   status: "pending" | "approved" | "rejected" | "executed" | "cancelled"
   initiated_by: string
   approved_by: string | null
+  approved_at?: string | null
   attempt_count: number | null
 }
 
 export type AuthAdmin = {
-  /** Blocage de connexion (ban) : posé à la suppression logique. */
-  updateUserById?: (id: string, attrs: { ban_duration: string }) => Promise<{ error: { message?: string } | null }>
+  /** Blocage de connexion (ban) : posé à la suppression logique, levé (« none ») à la réactivation. */
+  updateUserById?: (id: string, attrs: { ban_duration: string }) => Promise<{ error: unknown }>
   deleteUser: (id: string) => Promise<{ error: { message?: string; status?: number; code?: string } | null }>
 }
 
@@ -164,8 +172,61 @@ async function recordFailure(admin: Admin, req: DeletionRequestRow, code: string
   if (error) console.error("[profile-deletion] recordFailure", String(error.code || "").slice(0, 20))
 }
 
+/** Refus sur précondition (grâce, gel, écritures, données liées) : pas une tentative, attempt_count inchangé. */
+async function recordRefusal(admin: Admin, req: DeletionRequestRow, code: string) {
+  const { error } = await admin
+    .from("profile_deletion_requests")
+    .update({ last_attempt_at: new Date().toISOString(), last_error: code })
+    .eq("id", req.id)
+  if (error) console.error("[profile-deletion] recordRefusal", String(error.code || "").slice(0, 20))
+}
+
 /** Ban de connexion quasi définitif (≈ 100 ans) posé à la suppression logique. */
 export const LOGIN_BAN_DURATION = "876000h"
+/** Levée du ban (GoTrue) à la réactivation. */
+export const LOGIN_BAN_LIFTED = "none"
+
+type BanResult = { ok: true } | { ok: false; code: "LOGIN_BAN_FAILED" | "SESSION_REVOKE_FAILED" | "LOGIN_UNBAN_FAILED" }
+
+/**
+ * Coupe réellement l'accès (QA P1) : 1. ban GoTrue (refresh et reconnexion refusés),
+ * 2. PUIS suppression des sessions et refresh tokens (gwa_revoke_user_sessions, SECURITY DEFINER).
+ * Ordre choisi pour qu'aucune nouvelle session ne puisse naître entre les deux. Idempotent : un
+ * échec renvoie un code réessayable, l'étape SQL précédente étant elle-même idempotente.
+ */
+export async function blockLoginAndRevokeSessions(admin: Admin, authAdmin: AuthAdmin, userId: string): Promise<BanResult> {
+  if (!authAdmin.updateUserById) return { ok: false, code: "LOGIN_BAN_FAILED" }
+  try {
+    const ban = await authAdmin.updateUserById(userId, { ban_duration: LOGIN_BAN_DURATION })
+    if (ban.error) return { ok: false, code: "LOGIN_BAN_FAILED" }
+  } catch {
+    return { ok: false, code: "LOGIN_BAN_FAILED" }
+  }
+  const { error } = await admin.rpc("gwa_revoke_user_sessions", { p_user: userId })
+  if (error) return { ok: false, code: "SESSION_REVOKE_FAILED" }
+  return { ok: true }
+}
+
+/** Levée du ban GoTrue (réactivation). Sans effet si aucun ban n'était posé. */
+export async function liftLoginBan(authAdmin: AuthAdmin, userId: string): Promise<BanResult> {
+  if (!authAdmin.updateUserById) return { ok: false, code: "LOGIN_UNBAN_FAILED" }
+  try {
+    const res = await authAdmin.updateUserById(userId, { ban_duration: LOGIN_BAN_LIFTED })
+    return res.error ? { ok: false, code: "LOGIN_UNBAN_FAILED" } : { ok: true }
+  } catch {
+    return { ok: false, code: "LOGIN_UNBAN_FAILED" }
+  }
+}
+
+/** Passe une approbation périmée en « expired » (nouvelle demande et nouvelle revue exigées). */
+export async function expireApproval(admin: Admin, req: DeletionRequestRow): Promise<void> {
+  const { error } = await admin
+    .from("profile_deletion_requests")
+    .update({ status: "expired", last_error: "APPROVAL_EXPIRED", last_attempt_at: new Date().toISOString() })
+    .eq("id", req.id)
+    .eq("status", "approved")
+  if (error) console.error("[profile-deletion] expire", String(error.code || "").slice(0, 20))
+}
 
 /**
  * Exécute une purge APPROUVÉE (revue humaine tracée), dans un ordre sûr et réessayable.
@@ -175,12 +236,14 @@ export const LOGIN_BAN_DURATION = "876000h"
  *   2. aucun blocage (litige, commande en cours, séquestre/retrait, gel manuel) ; ne supprime jamais un solde ;
  *   3. aucune écriture comptable (conservation 10 ans) : sinon 409 refus, la demande reste réessayable
  *      tant que la table de correspondance (pseudonymisation) n'existe pas ;
+ *   3 bis. aucune donnée liée par une FK NO ACTION (sinon 409 LINKED_DATA_PRESENT, non réessayable) ;
  *   4. auth.admin.deleteUser (service_role) : le profil part en cascade dans la même transaction ;
  *      une FK bloquante fait échouer le tout sans rien supprimer ;
  *   5. profil résiduel supprimé (si aucune cascade) ;
  *   6. clôture atomique (gwa_mark_deletion_executed) : cible effacée du journal, conservation 5 ans.
- * Jamais de profil supprimé avant le compte auth → aucun compte auth orphelin. Chaque échec ou refus est
- * journalisé (attempt_count, last_error = code, audit_logs) ; la demande reste « approved ».
+ * Jamais de profil supprimé avant le compte auth → aucun compte auth orphelin. Chaque refus est journalisé
+ * (last_error = code, audit_logs) sans compter de tentative ; chaque échec technique incrémente
+ * attempt_count (plafond MAX_PURGE_ATTEMPTS). L'approbation expire après 7 jours (« expired »).
  */
 export async function executeHardDelete(
   admin: Admin,
@@ -189,6 +252,7 @@ export async function executeHardDelete(
   actor: string,
 ): Promise<HardDeleteResult> {
   const target = req.target_user_id
+  // Échec technique : compte comme une tentative (plafonnée à MAX_PURGE_ATTEMPTS).
   const fail = async (status: number, code: string, error: string, retryable = true): Promise<HardDeleteResult> => {
     await recordFailure(admin, req, code)
     await writeDeletionAudit(admin, {
@@ -199,12 +263,38 @@ export async function executeHardDelete(
     })
     return { ok: false, status, code, error, retryable }
   }
+  // Refus sur précondition : code motif clair, journalisé, SANS incrémenter attempt_count.
+  const refuse = async (
+    status: number,
+    code: string,
+    error: string,
+    retryable: boolean,
+    extra: Record<string, unknown> = {},
+  ): Promise<HardDeleteResult> => {
+    await recordRefusal(admin, req, code)
+    await writeDeletionAudit(admin, {
+      action: "hard_delete_refused",
+      actor,
+      target,
+      metadata: { request_id: req.id, pseudo_id: req.pseudo_id ?? null, code, ...extra },
+    })
+    return { ok: false, status, code, error, retryable }
+  }
+
+  // 0. Approbation valable 7 jours ; tentatives techniques plafonnées.
+  if (req.status === "approved" && isApprovalExpired(req.approved_at)) {
+    await expireApproval(admin, req)
+    return refuse(409, "APPROVAL_EXPIRED", APPROVAL_EXPIRED_MESSAGE, false)
+  }
+  if ((req.attempt_count || 0) >= MAX_PURGE_ATTEMPTS) {
+    return refuse(409, "MAX_ATTEMPTS_REACHED", MAX_ATTEMPTS_MESSAGE, false)
+  }
 
   // 1. Délai de grâce (fail-closed : date absente = non écoulé)
   const grace = req.grace_until ? Date.parse(req.grace_until) : Number.NaN
   if (!Number.isFinite(grace) || grace > Date.now()) {
     const until = Number.isFinite(grace) ? new Date(grace).toISOString().slice(0, 10) : "inconnue"
-    return fail(409, "GRACE_PERIOD_ACTIVE", `Délai de grâce en cours : purge possible à partir du ${until}.`)
+    return refuse(409, "GRACE_PERIOD_ACTIVE", `Délai de grâce en cours : purge possible à partir du ${until}.`, true)
   }
 
   // 2. Gels et blocages (fail-closed si la vérification échoue)
@@ -212,7 +302,7 @@ export async function executeHardDelete(
   if (blockError || !Array.isArray(blockers)) return fail(503, "BLOCKERS_CHECK_FAILED", "Vérification des blocages impossible. Réessayez.")
   if (blockers.length > 0) {
     const msg = (blockers as string[]).map((b) => PURGE_BLOCKER_MESSAGES[b] || b).join(" ")
-    return fail(409, "PURGE_BLOCKED", `Purge bloquée. ${msg} La demande reste réessayable.`)
+    return refuse(409, "PURGE_BLOCKED", `Purge bloquée. ${msg} La demande reste réessayable.`, true, { blockers })
   }
 
   // 3. Écritures comptables : refus (jamais de réécriture), demande réessayable
@@ -221,7 +311,17 @@ export async function executeHardDelete(
   if (hasAccounting === true) {
     const { data: until } = await admin.rpc("gwa_profile_accounting_retention_until", { p_user_id: target })
     const suffix = typeof until === "string" ? ` Écritures conservées jusqu'au ${until}.` : ""
-    return fail(409, "ACCOUNTING_PRESENT_NO_PSEUDONYMIZATION", `${HARD_DELETE_BLOCKED_MESSAGE}${suffix}`)
+    return refuse(409, "ACCOUNTING_PRESENT_NO_PSEUDONYMIZATION", `${HARD_DELETE_BLOCKED_MESSAGE}${suffix}`, true)
+  }
+
+  // 3 bis. Données liées par une FK NO ACTION / RESTRICT (messages, conversations, avis, commandes
+  //        sur mesure, litiges…) : deleteUser échouerait. Refus clair, non réessayable en l'état
+  //        (stratégie future : anonymisation / tombstone, note de conception).
+  const { data: fkBlockers, error: fkError } = await admin.rpc("gwa_profile_purge_fk_blockers", { p_user_id: target })
+  if (fkError || !Array.isArray(fkBlockers)) return fail(503, "LINKED_DATA_CHECK_FAILED", "Vérification des données liées impossible. Réessayez.")
+  if (fkBlockers.length > 0) {
+    const tables = (fkBlockers as string[]).map((t) => String(t).slice(0, 80))
+    return refuse(409, "LINKED_DATA_PRESENT", `${LINKED_DATA_PRESENT_MESSAGE} (${tables.join(", ")})`, false, { linked: tables })
   }
 
   // 4. Compte auth (cascade profil)

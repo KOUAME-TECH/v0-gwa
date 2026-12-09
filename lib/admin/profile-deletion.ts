@@ -51,10 +51,58 @@ export const HOLD_TYPE_LABELS: Record<HoldType, string> = {
   other: "Autre",
 }
 
-/** Origine : « user » (14 j de grâce) seulement pour le motif user_request ; sinon « gwa » (30 j). */
-export function originForReason(code: DeletionReasonCode): "gwa" | "user" {
-  return code === "user_request" ? "user" : "gwa"
+/**
+ * Origine d'une demande initiée par un ADMINISTRATEUR : toujours « gwa » (30 j de grâce), quel que
+ * soit le motif, y compris user_request (QA P2 : l'initiateur ne peut pas ramener la grâce à 14 j).
+ * L'origine « user » (14 j) est réservée à une demande du titulaire lui-même (acteur = cible),
+ * imposée en SQL (gwa_soft_delete_profile → USER_ORIGIN_REQUIRES_SELF, contrainte
+ * profile_deletion_requests_user_origin_self). Aucun parcours membre n'existe encore.
+ */
+export function originForAdminRequest(): "gwa" {
+  return "gwa"
 }
+
+/**
+ * Sévérités permises par audit_logs_severity_check en prod (lue le 09/12/2026) :
+ * info | warning | critical. « high » est refusé (23514) : QA P0 sur 63dcfca.
+ */
+export const AUDIT_SEVERITIES = ["info", "warning", "critical"] as const
+export type AuditSeverity = (typeof AUDIT_SEVERITIES)[number]
+
+/** Sévérité par action : critical pour ce qui retire ou efface un compte, warning sinon. */
+export const DELETION_AUDIT_SEVERITY: Record<string, AuditSeverity> = {
+  soft_delete: "critical",
+  request_hard_delete: "critical",
+  approve_hard_delete: "critical",
+  hard_delete_executed: "critical",
+  restore_profile: "critical",
+  mark_fake_profile: "warning",
+  reject_hard_delete: "warning",
+  hard_delete_failed: "warning",
+  hard_delete_refused: "warning",
+  place_hold: "warning",
+  release_hold: "warning",
+}
+
+export function deletionAuditSeverity(action: string): AuditSeverity {
+  return DELETION_AUDIT_SEVERITY[action] ?? "warning"
+}
+
+/**
+ * Validité d'une approbation de purge : 7 jours après approved_at (QA P2). Au-delà, la demande passe
+ * « expired » : nouvelle demande et nouvelle revue à quatre yeux. Miroir SQL : gwa_deletion_approval_valid_days.
+ * L'approbation n'est possible qu'APRÈS la fin de la grâce (sinon 409 sans rien prendre).
+ */
+export const APPROVAL_VALID_DAYS = 7
+
+export function isApprovalExpired(approvedAt: string | null | undefined, now = Date.now()): boolean {
+  const t = approvedAt ? Date.parse(approvedAt) : Number.NaN
+  if (!Number.isFinite(t)) return true
+  return now - t > APPROVAL_VALID_DAYS * 86_400_000
+}
+
+/** Nombre maximal d'échecs techniques d'exécution (deleteUser, etc.) avant refus définitif. */
+export const MAX_PURGE_ATTEMPTS = 5
 
 /** Actions initiées depuis la section Utilisateurs (super_admin | support ; gels : super_admin). */
 export const initiateDeletionBodySchema = z.discriminatedUnion("action", [
@@ -63,6 +111,8 @@ export const initiateDeletionBodySchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("request_hard_delete"), reason_code: deletionReasonCodeSchema }),
   z.object({ action: z.literal("place_hold"), hold_type: z.enum(HOLD_TYPES) }),
   z.object({ action: z.literal("release_hold"), hold_type: z.enum(HOLD_TYPES) }),
+  // Réactivation (erreur, contestation pendant la grâce) : lève suppression logique, suspension et ban.
+  z.object({ action: z.literal("restore_profile") }),
 ])
 
 /** Décisions sur une demande de purge (super_admin | finance_admin, ≠ initiateur). */
@@ -139,3 +189,16 @@ export const PURGE_BLOCKER_MESSAGES: Record<string, string> = {
 
 export const PROFILE_DELETION_DISABLED_MESSAGE =
   "La suppression des profils n'est pas activée."
+
+/** Données liées par une FK NO ACTION (messages, conversations, avis, commandes sur mesure, litiges…). */
+export const LINKED_DATA_PRESENT_MESSAGE =
+  "Purge refusée : des données liées empêchent la suppression du compte (messages, conversations, avis, commandes sur mesure, litiges…). Leur anonymisation n'est pas encore disponible ; le profil reste supprimé logiquement. Ce refus n'est pas réessayable en l'état."
+
+export const APPROVAL_EXPIRED_MESSAGE =
+  "Approbation expirée (plus de 7 jours) : créez une nouvelle demande de purge, qui sera revue par un second administrateur."
+
+export const MAX_ATTEMPTS_MESSAGE =
+  "Trop d'échecs d'exécution pour cette demande : purge arrêtée. Vérifiez les données liées avant une nouvelle demande."
+
+export const RESTORE_MESSAGE =
+  "Profil réactivé : suppression logique et suspension levées, connexion rétablie, purge en cours annulée. Les annonces restent en pause."

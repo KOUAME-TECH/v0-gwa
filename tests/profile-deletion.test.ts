@@ -18,6 +18,13 @@ const state = {
   banError: null as null | { message: string },
   deleteUserError: null as null | { message?: string; status?: number; code?: string },
   profileStillThere: false,
+  approvedAt: new Date().toISOString(),
+  profileRow: undefined as undefined | null | Record<string, unknown>,
+  fkBlockers: [] as string[],
+  revokeError: null as null | { message: string },
+  restoreError: null as null | { message: string },
+  auditError: false,
+  unbanError: null as null | { message: string },
   calls: [] as string[],
   selects: [] as string[],
   ors: [] as string[],
@@ -44,13 +51,14 @@ function chain(table: string) {
     },
     update: (values: Record<string, unknown>) => {
       isUpdate = true
+      state.calls.push(`update:${table}`)
       state.updates.push({ table, values })
       return q
     },
     insert: (row: Record<string, unknown>) => {
       if (table === "audit_logs") state.audits.push(row)
       state.calls.push(`insert:${table}`)
-      return { ...q, then: (r: any) => r({ error: null }) , select: () => ({ single: async () => ({ data: { id: "req-1" }, error: null }) }) }
+      return { ...q, then: (r: any) => r({ error: table === "audit_logs" && state.auditError ? { code: "23514" } : null }), select: () => ({ single: async () => ({ data: { id: "req-1" }, error: null }) }) }
     },
     delete: () => {
       state.calls.push(`delete:${table}`)
@@ -66,9 +74,13 @@ function chain(table: string) {
       }
       return Promise.resolve({ data: [], error: null })
     },
+    single: async () => ({ data: { id: "x", is_verified: true, is_suspended: false }, error: null }),
     maybeSingle: async () => {
       if (table === "admin_roles") return { data: null, error: null }
-      if (table === "profiles") return { data: state.profileStillThere ? { id: "x" } : null, error: null }
+      if (table === "profiles") {
+        if (state.profileRow !== undefined) return { data: state.profileRow, error: null }
+        return { data: state.profileStillThere ? { id: "x" } : null, error: null }
+      }
       if (table === "profile_deletion_requests") return { data: state.request, error: null }
       return { data: null, error: null }
     },
@@ -88,11 +100,18 @@ const adminClient = {
     if (fn === "gwa_profile_deletion_blockers") return { data: state.blockers, error: null }
     if (fn === "gwa_soft_delete_profile") return { data: "2027-01-08T00:00:00.000Z", error: null }
     if (fn === "gwa_profile_accounting_retention_until") return { data: "2034-12-31", error: null }
+    if (fn === "gwa_profile_purge_fk_blockers") return { data: state.fkBlockers, error: null }
+    if (fn === "gwa_revoke_user_sessions") return { data: 1, error: state.revokeError }
+    if (fn === "gwa_restore_profile") return { data: null, error: state.restoreError }
     return { data: null, error: null }
   },
   auth: {
     admin: {
-      updateUserById: async () => {
+      updateUserById: async (_id: string, attrs: { ban_duration: string }) => {
+        if (attrs.ban_duration === "none") {
+          state.calls.push("auth.unban")
+          return { error: state.unbanError }
+        }
         state.calls.push("auth.ban")
         return { error: state.banError }
       },
@@ -120,6 +139,8 @@ vi.mock("@/lib/auth/require-admin", async () => {
   })
   return {
     requireAdmin: async () => base(),
+    requireAdminAction: async (action: any) =>
+      perms.canPerformAdminAction(state.role as any, action) ? base() : { ...base(), isAdmin: false as const, error: "Accès refusé" },
     requireAdminSection: async (section: any) =>
       perms.canAccessSection(state.role as any, section)
         ? base()
@@ -134,14 +155,23 @@ import {
   canPerformAdminAction,
   canToggleFeatureFlag,
   proxyEnforcedSection,
+  requiredActionForPath,
+  canAccessAdminPath,
   type AdminRole,
 } from "@/lib/auth/admin-permissions"
+import { memberWriteStatus, assertMemberCanWrite } from "@/lib/auth/member-guard"
 import {
   PROFILE_DELETION_RETENTION,
   accountingRetentionUntil,
   assertDistinctApprover,
   graceDaysFor,
-  originForReason,
+  originForAdminRequest,
+  AUDIT_SEVERITIES,
+  DELETION_AUDIT_SEVERITY,
+  APPROVAL_VALID_DAYS,
+  MAX_PURGE_ATTEMPTS,
+  deletionAuditSeverity,
+  isApprovalExpired,
   canApproveProfileDeletion,
   canInitiateProfileDeletion,
   initiateDeletionBodySchema,
@@ -171,6 +201,13 @@ beforeEach(() => {
   state.banError = null
   state.deleteUserError = null
   state.profileStillThere = false
+  state.approvedAt = new Date().toISOString()
+  state.profileRow = undefined
+  state.fkBlockers = []
+  state.revokeError = null
+  state.restoreError = null
+  state.auditError = false
+  state.unbanError = null
   state.calls = []
   state.selects = []
   state.ors = []
@@ -254,8 +291,39 @@ describe("matrice de rôles", () => {
     expect(accountingRetentionUntil("2024-12-31T23:59:59Z")).toBe("2034-12-31")
     expect(graceDaysFor("gwa")).toBe(30)
     expect(graceDaysFor("user")).toBe(14)
-    expect(originForReason("user_request")).toBe("user")
-    expect(originForReason("fake_profile")).toBe("gwa")
+    // Depuis le back-office la grâce est toujours de 30 j, même pour le motif « demande de l'utilisateur ».
+    expect(originForAdminRequest()).toBe("gwa")
+    expect(APPROVAL_VALID_DAYS).toBe(7)
+  })
+
+  it("audit_logs : seules les sévérités info | warning | critical de la prod sont écrites (QA P0)", () => {
+    expect([...AUDIT_SEVERITIES]).toEqual(["info", "warning", "critical"])
+    for (const [action, sev] of Object.entries(DELETION_AUDIT_SEVERITY)) {
+      expect(AUDIT_SEVERITIES, action).toContain(sev)
+    }
+    expect(deletionAuditSeverity("action_inconnue")).toBe("warning")
+    expect(deletionAuditSeverity("hard_delete_executed")).toBe("critical")
+    const src = readFileSync(path.resolve(__dirname, "../lib/admin/profile-deletion-server.ts"), "utf8")
+    expect(src).not.toMatch(/severity:\s*"high"/)
+  })
+
+  it("approbation valable 7 jours ; date illisible = expirée (fail-closed)", () => {
+    const now = Date.parse("2026-12-20T00:00:00Z")
+    expect(isApprovalExpired("2026-12-14T00:00:00Z", now)).toBe(false)
+    expect(isApprovalExpired("2026-12-12T23:59:00Z", now)).toBe(true)
+    expect(isApprovalExpired(null, now)).toBe(true)
+    expect(isApprovalExpired("n'importe quoi", now)).toBe(true)
+  })
+
+  it("chemins réservés aux approbateurs : moderator, support, admin refusés ; super_admin et finance_admin acceptés", () => {
+    for (const p of ["/admin/profile-deletions", "/api/admin/profile-deletion-requests"]) {
+      expect(requiredActionForPath(p)).toBe("approve_hard_delete")
+      expect(canAccessAdminPath("super_admin", p)).toBe(true)
+      expect(canAccessAdminPath("finance_admin", p)).toBe(true)
+      for (const r of ["moderator", "support", "admin"] as AdminRole[]) expect(canAccessAdminPath(r, p), `${r} ${p}`).toBe(false)
+    }
+    expect(canAccessAdminPath("moderator", "/admin/products")).toBe(true)
+    expect(canAccessAdminPath("support", "/admin/users")).toBe(true)
   })
 
   it("gels manuels : super_admin seulement ; finance_admin approuve sans administrer", () => {
@@ -353,7 +421,10 @@ describe("POST /api/admin/users/[id]/deletion — inerte derrière le drapeau", 
     expect(r.status).toBe(200)
     expect(state.calls.indexOf("insert:audit_logs")).toBeLessThan(state.calls.indexOf("rpc:gwa_soft_delete_profile"))
     expect(state.calls).toContain("auth.ban")
+    // Connexion réellement coupée : ban PUIS révocation des sessions.
+    expect(state.calls.indexOf("auth.ban")).toBeLessThan(state.calls.indexOf("rpc:gwa_revoke_user_sessions"))
     expect(state.calls).not.toContain("auth.deleteUser")
+    expect(state.audits[0]).toMatchObject({ severity: "critical" })
     expect(JSON.stringify(state.audits)).not.toMatch(/@|\+225/)
     expect(r.body.grace_until).toBe("2027-01-08T00:00:00.000Z")
   })
@@ -364,6 +435,58 @@ describe("POST /api/admin/users/[id]/deletion — inerte derrière le drapeau", 
     const r = await call(soft)
     expect(r.status).toBe(502)
     expect(r.body).toMatchObject({ code: "LOGIN_BAN_FAILED", retryable: true })
+  })
+
+  it("révocation des sessions en échec → 502 réessayable SESSION_REVOKE_FAILED", async () => {
+    state.flag = true
+    state.revokeError = { message: "x" }
+    const r = await call(soft)
+    expect(r.status).toBe(502)
+    expect(r.body).toMatchObject({ code: "SESSION_REVOKE_FAILED", retryable: true })
+  })
+
+  it("motif user_request choisi par un administrateur → grâce 30 j (origine gwa), jamais 14 j", async () => {
+    state.flag = true
+    const r = await call({ action: "soft_delete", reason_code: "user_request" })
+    expect(r.status).toBe(200)
+    expect(state.audits[0]).toMatchObject({ metadata: { reason_code: "user_request", origin: "gwa" } })
+  })
+
+  it("mark_fake_profile : audit écrit AVANT ; audit impossible → 503, profil non modifié", async () => {
+    state.flag = true
+    const ok = await call({ action: "mark_fake_profile", reason_code: "fake_profile" })
+    expect(ok.status).toBe(200)
+    expect(state.calls.indexOf("insert:audit_logs")).toBeLessThan(state.calls.indexOf("update:profiles"))
+    expect(state.audits[0]).toMatchObject({ action: "mark_fake_profile", severity: "warning" })
+    state.updates = []
+    state.auditError = true
+    const ko = await call({ action: "mark_fake_profile", reason_code: "fake_profile" })
+    expect(ko.status).toBe(503)
+    expect(state.updates.some((u) => u.table === "profiles")).toBe(false)
+  })
+
+  it("restore_profile : audit avant, base puis levée du ban ; échec du ban → 502 réessayable", async () => {
+    state.flag = true
+    const ok = await call({ action: "restore_profile" })
+    expect(ok.status).toBe(200)
+    expect(state.calls.indexOf("insert:audit_logs")).toBeLessThan(state.calls.indexOf("rpc:gwa_restore_profile"))
+    expect(state.calls.indexOf("rpc:gwa_restore_profile")).toBeLessThan(state.calls.indexOf("auth.unban"))
+    state.calls = []
+    state.unbanError = { message: "x" }
+    const ko = await call({ action: "restore_profile" })
+    expect(ko.status).toBe(502)
+    expect(ko.body).toMatchObject({ code: "LOGIN_UNBAN_FAILED", retryable: true })
+  })
+
+  it("restore_profile : rôles sans droit refusés ; audit impossible → rien n'est fait", async () => {
+    state.flag = true
+    state.role = "admin"
+    expect((await call({ action: "restore_profile" })).status).toBe(403)
+    state.role = "support"
+    state.auditError = true
+    expect((await call({ action: "restore_profile" })).status).toBe(503)
+    expect(state.calls).not.toContain("rpc:gwa_restore_profile")
+    expect(state.calls).not.toContain("auth.unban")
   })
 
   it("gel manuel : super_admin seulement, journalisé ; support → 403", async () => {
@@ -397,6 +520,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     status: "approved",
     initiated_by: INITIATOR,
     approved_by: state.userId,
+    approved_at: state.approvedAt,
     attempt_count: 0,
   })
   const run = () => executeHardDelete(adminClient, adminClient.auth.admin, req(), state.userId)
@@ -405,7 +529,14 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     const r = await run()
     expect(r.ok).toBe(true)
     const order = state.calls.filter((c) => !c.startsWith("insert:audit"))
-    expect(order).toEqual(["rpc:gwa_profile_deletion_blockers", "rpc:gwa_profile_has_accounting", "auth.deleteUser", "rpc:gwa_mark_deletion_executed"])
+    expect(order).toEqual([
+      "rpc:gwa_profile_deletion_blockers",
+      "rpc:gwa_profile_has_accounting",
+      "rpc:gwa_profile_purge_fk_blockers",
+      "auth.deleteUser",
+      "rpc:gwa_mark_deletion_executed",
+    ])
+    expect(state.audits.every((a) => AUDIT_SEVERITIES.includes(a.severity as never))).toBe(true)
     expect(state.calls.some((c) => /anonymize|update:orders|update:invoices|update:financial_ledger/.test(c))).toBe(false)
     expect(state.audits.at(-1)).toMatchObject({ action: "hard_delete_executed", target_id: "55555555-5555-4555-8555-555555555555" })
   })
@@ -416,6 +547,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     expect(r).toMatchObject({ ok: false, status: 409, code: "GRACE_PERIOD_ACTIVE", retryable: true })
     expect(state.calls).not.toContain("auth.deleteUser")
     expect(state.updates.at(-1)?.values).toMatchObject({ last_error: "GRACE_PERIOD_ACTIVE" })
+    expect(state.updates.some((u) => "attempt_count" in u.values)).toBe(false) // un refus n'est pas une tentative
     expect(state.updates.some((u) => u.values.status === "cancelled" || u.values.status === "executed")).toBe(false)
   })
 
@@ -441,6 +573,38 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     expect(state.calls).not.toContain("auth.deleteUser")
     expect(state.updates.some((u) => u.values.status === "cancelled")).toBe(false)
     expect(state.updates.at(-1)?.values).toMatchObject({ last_error: "ACCOUNTING_PRESENT_NO_PSEUDONYMIZATION" })
+    expect(state.updates.some((u) => "attempt_count" in u.values)).toBe(false)
+  })
+
+  it("données liées (FK NO ACTION) → 409 LINKED_DATA_PRESENT non réessayable, sans tentative ni appel Auth", async () => {
+    state.fkBlockers = ["messages.sender_id", "conversations.participant_1"]
+    const r = await run()
+    expect(r).toMatchObject({ ok: false, status: 409, code: "LINKED_DATA_PRESENT", retryable: false })
+    if (!r.ok) expect(r.error).toMatch(/messages\.sender_id/)
+    expect(state.calls).not.toContain("auth.deleteUser")
+    expect(state.updates.some((u) => "attempt_count" in u.values)).toBe(false)
+    expect(state.updates.at(-1)?.values).toMatchObject({ last_error: "LINKED_DATA_PRESENT" })
+    expect(state.audits.at(-1)).toMatchObject({ action: "hard_delete_refused", severity: "warning" })
+  })
+
+  it("approbation de plus de 7 jours → 409 APPROVAL_EXPIRED, demande « expired », rien n'est supprimé", async () => {
+    state.approvedAt = new Date(Date.now() - 8 * 86400000).toISOString()
+    const r = await run()
+    expect(r).toMatchObject({ ok: false, status: 409, code: "APPROVAL_EXPIRED", retryable: false })
+    expect(state.updates.some((u) => u.values.status === "expired")).toBe(true)
+    expect(state.calls.filter((c) => c.startsWith("rpc:") || c === "auth.deleteUser")).toEqual([])
+  })
+
+  it("approbation sans date → expirée (fail-closed)", async () => {
+    state.approvedAt = null as unknown as string
+    expect(await run()).toMatchObject({ ok: false, code: "APPROVAL_EXPIRED" })
+    expect(state.calls).not.toContain("auth.deleteUser")
+  })
+
+  it("plafond de tentatives techniques → 409 MAX_ATTEMPTS_REACHED, non réessayable", async () => {
+    const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), attempt_count: MAX_PURGE_ATTEMPTS }, state.userId)
+    expect(r).toMatchObject({ ok: false, code: "MAX_ATTEMPTS_REACHED", retryable: false })
+    expect(state.calls).not.toContain("auth.deleteUser")
   })
 
   it("échec Auth → 502 réessayable, journalisé, profil jamais supprimé avant le compte", async () => {
@@ -500,6 +664,149 @@ describe("POST /api/admin/profile-deletion-requests", () => {
   })
 })
 
+describe("approbations : audit avant décision, pas d'approbation pendant la grâce", () => {
+  const ID = "44444444-4444-4444-8444-444444444444"
+  const call = async (body: unknown) => {
+    const { POST } = await import("@/app/api/admin/profile-deletion-requests/route")
+    const res = await POST(new NextRequest("https://mygwa.org/api/admin/profile-deletion-requests", { method: "POST", body: JSON.stringify(body) }))
+    if (!res) throw new Error("POST sans réponse")
+    return { status: res.status, body: await res.json() }
+  }
+  const pending = (grace: string) => ({ id: ID, target_user_id: TARGET, kind: "hard", status: "pending", initiated_by: INITIATOR, approved_by: null, pseudo_id: "55555555-5555-4555-8555-555555555555", grace_until: grace, attempt_count: 0 })
+
+  it("approbation pendant la grâce → 409 GRACE_PERIOD_ACTIVE : rien n'est pris, rien n'est journalisé ni supprimé", async () => {
+    state.flag = true
+    state.role = "finance_admin"
+    state.request = pending(new Date(Date.now() + 5 * 86400000).toISOString())
+    const r = await call({ action: "approve_hard_delete", requestId: ID })
+    expect(r).toMatchObject({ status: 409, body: { code: "GRACE_PERIOD_ACTIVE", retryable: true } })
+    expect(state.updates).toEqual([])
+    expect(state.calls).not.toContain("auth.deleteUser")
+  })
+
+  it("refus : audit écrit AVANT la mise à jour ; audit impossible → 503 sans modification", async () => {
+    state.flag = true
+    state.role = "finance_admin"
+    state.request = pending("2026-01-01T00:00:00.000Z")
+    const ok = await call({ action: "reject_hard_delete", requestId: ID, reason_code: "other" })
+    expect(ok.status).toBe(200)
+    expect(state.calls.indexOf("insert:audit_logs")).toBeLessThan(state.calls.indexOf("update:profile_deletion_requests"))
+    expect(state.audits[0]).toMatchObject({ action: "reject_hard_delete", severity: "warning" })
+    state.updates = []
+    state.auditError = true
+    const ko = await call({ action: "reject_hard_delete", requestId: ID, reason_code: "other" })
+    expect(ko.status).toBe(503)
+    expect(state.updates).toEqual([])
+  })
+
+  it("approbation : audit impossible → 503, demande non prise", async () => {
+    state.flag = true
+    state.role = "finance_admin"
+    state.request = pending("2026-01-01T00:00:00.000Z")
+    state.auditError = true
+    expect((await call({ action: "approve_hard_delete", requestId: ID })).status).toBe(503)
+    expect(state.updates).toEqual([])
+  })
+})
+
+describe("PATCH /api/admin/users/[id] — réactivation lève le ban", () => {
+  const call = async (body: unknown) => {
+    const { PATCH } = await import("@/app/api/admin/users/[id]/route")
+    const res = await PATCH(new NextRequest(`https://mygwa.org/api/admin/users/${TARGET}`, { method: "PATCH", body: JSON.stringify(body) }), {
+      params: Promise.resolve({ id: TARGET }),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+
+  it("unsuspend d'un profil suspendu → base mise à jour PUIS ban levé", async () => {
+    state.role = "super_admin"
+    state.profileRow = { id: TARGET, is_verified: true, is_suspended: true, deleted_at: null }
+    const r = await call({ action: "unsuspend" })
+    expect(r.status).toBe(200)
+    expect(state.calls).toContain("auth.unban")
+    expect(state.calls).not.toContain("auth.ban")
+  })
+
+  it("unsuspend idempotent (déjà non suspendu) : le ban est quand même levé (état partiel)", async () => {
+    state.role = "super_admin"
+    state.profileRow = { id: TARGET, is_verified: true, is_suspended: false, deleted_at: null }
+    const r = await call({ action: "unsuspend" })
+    expect(r.body.idempotent).toBe(true)
+    expect(state.calls).toContain("auth.unban")
+  })
+
+  it("échec de la levée du ban → 502 réessayable, pas de succès silencieux", async () => {
+    state.role = "super_admin"
+    state.profileRow = { id: TARGET, is_verified: true, is_suspended: true, deleted_at: null }
+    state.unbanError = { message: "x" }
+    const r = await call({ action: "unsuspend" })
+    expect(r).toMatchObject({ status: 502, body: { code: "LOGIN_UNBAN_FAILED", retryable: true } })
+  })
+
+  it("profil supprimé logiquement : unsuspend refusé 409 PROFILE_SOFT_DELETED (passer par restore_profile)", async () => {
+    state.role = "super_admin"
+    state.profileRow = { id: TARGET, is_verified: true, is_suspended: true, deleted_at: "2026-12-01T00:00:00Z" }
+    const r = await call({ action: "unsuspend" })
+    expect(r).toMatchObject({ status: 409, body: { code: "PROFILE_SOFT_DELETED" } })
+    expect(state.calls).not.toContain("auth.unban")
+  })
+})
+
+describe("garde central des écritures membres", () => {
+  const client = (row: Record<string, unknown> | null, error: { code: string } | null = null, fallbackRow: Record<string, unknown> | null = null) => {
+    let n = 0
+    const q: any = {
+      select: () => q,
+      eq: () => q,
+      maybeSingle: async () => {
+        n += 1
+        if (n === 1) return { data: row, error }
+        return { data: fallbackRow, error: null }
+      },
+    }
+    return { from: () => q }
+  }
+
+  it("profil actif → autorisé ; supprimé → ACCOUNT_DELETED ; suspendu → ACCOUNT_SUSPENDED", async () => {
+    expect(await memberWriteStatus("u", client({ is_suspended: false, deleted_at: null }))).toEqual({ blocked: false })
+    expect(await memberWriteStatus("u", client({ is_suspended: true, deleted_at: "2026-12-01T00:00:00Z" }))).toEqual({ blocked: true, code: "ACCOUNT_DELETED" })
+    expect(await memberWriteStatus("u", client({ is_suspended: true, deleted_at: null }))).toEqual({ blocked: true, code: "ACCOUNT_SUSPENDED" })
+  })
+
+  it("avant 093 (colonne absente) : repli sur is_suspended seul", async () => {
+    const missing = { code: "42703" }
+    expect(await memberWriteStatus("u", client(null, missing, { is_suspended: true }))).toEqual({ blocked: true, code: "ACCOUNT_SUSPENDED" })
+    expect(await memberWriteStatus("u", client(null, missing, { is_suspended: false }))).toEqual({ blocked: false })
+  })
+
+  it("erreur inconnue → refus fail-closed 503, jamais une écriture sur statut inconnu", async () => {
+    expect(await memberWriteStatus("u", client(null, { code: "XX000" }))).toEqual({ blocked: true, code: "ACCOUNT_STATUS_UNAVAILABLE" })
+    const res = await assertMemberCanWrite("u", client(null, { code: "XX000" }))
+    expect(res?.status).toBe(503)
+    const del = await assertMemberCanWrite("u", client({ is_suspended: false, deleted_at: "2026-12-01T00:00:00Z" }))
+    expect(del?.status).toBe(403)
+    expect(del?.headers.get("cache-control")).toBe("private, no-store")
+    expect(await assertMemberCanWrite("u", client({ is_suspended: false, deleted_at: null }))).toBeNull()
+  })
+
+  it("les routes membres qui écrivent appellent le garde (annonces, photos, retrait)", () => {
+    const root = path.resolve(__dirname, "..")
+    const routes: [string, number][] = [
+      ["app/api/products/route.ts", 1],
+      ["app/api/products/[id]/route.ts", 2],
+      ["app/api/products/[id]/photos/route.ts", 1],
+      ["app/api/wallet/withdraw/route.ts", 1],
+    ]
+    for (const [file, n] of routes) {
+      const src = readFileSync(path.join(root, file), "utf8")
+      expect((src.match(/assertMemberCanWrite\(user\.id\)/g) || []).length, file).toBe(n)
+    }
+    // Le retrait vérifie le statut AVANT tout calcul de solde.
+    const w = readFileSync(path.join(root, "app/api/wallet/withdraw/route.ts"), "utf8")
+    expect(w.indexOf("assertMemberCanWrite(user.id)")).toBeLessThan(w.indexOf("get_seller_eligible_proceeds"))
+  })
+})
+
 describe("proxy — section users", () => {
   it("finance_admin : /api/admin/users → 403, /admin/users → redirection /admin", async () => {
     vi.resetModules()
@@ -524,6 +831,32 @@ describe("proxy — section users", () => {
     expect(finances.status).toBe(200)
     const approvals = await proxy(new NextRequest("https://mygwa.org/api/admin/profile-deletion-requests"))
     expect(approvals.status).toBe(200)
+    const approvalsPage = await proxy(new NextRequest("https://mygwa.org/admin/profile-deletions"))
+    expect(approvalsPage.status).toBe(200)
+    vi.doUnmock("@supabase/ssr")
+    vi.doUnmock("@/lib/supabase/middleware")
+  })
+})
+
+describe("proxy — page des purges cachée aux rôles sans droit d'approbation", () => {
+  it.each(["moderator", "support", "admin"])("%s : page → redirection /admin, API → 403", async (role) => {
+    vi.resetModules()
+    vi.doMock("@/lib/supabase/middleware", () => ({ updateSession: vi.fn(async () => NextResponse.next()) }))
+    vi.doMock("@supabase/ssr", () => ({
+      createServerClient: () => ({
+        auth: { getUser: async () => ({ data: { user: { id: "u-x" } } }) },
+        from: () => {
+          const q: any = { select: () => q, eq: () => q, maybeSingle: async () => ({ data: { id: "r", role } }) }
+          return q
+        },
+      }),
+    }))
+    const { proxy } = await import("@/proxy")
+    const page = await proxy(new NextRequest("https://mygwa.org/admin/profile-deletions"))
+    expect(page.status).toBe(307)
+    expect(page.headers.get("location")).toBe("https://mygwa.org/admin")
+    const api = await proxy(new NextRequest("https://mygwa.org/api/admin/profile-deletion-requests"))
+    expect(api.status).toBe(403)
     vi.doUnmock("@supabase/ssr")
     vi.doUnmock("@/lib/supabase/middleware")
   })
