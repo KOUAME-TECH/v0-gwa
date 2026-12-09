@@ -1,0 +1,176 @@
+# Déploiement production Vercel via la CLI (voie gratuite : l'intégration Git Vercel
+# refuse de déployer un repo d'organisation privée sur le plan Hobby).
+# Lancement manuel uniquement, sur un SHA présent dans l'historique de main.
+# Voir docs/deploy-vercel.md.
+name: Deploy Vercel Production (CLI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "SHA complet (40 caractères hexadécimaux) présent dans l'historique de main"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-vercel-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Déployer en production
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      # L'entrée n'est jamais interpolée dans un script : elle passe par une variable d'env.
+      INPUT_SHA: ${{ inputs.sha }}
+    steps:
+      - name: Valider le SHA et la référence du workflow
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${INPUT_SHA,,}"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Entrée sha invalide : attendu 40 caractères hexadécimaux."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Ce workflow doit être lancé depuis la branche main (référence utilisée : $GITHUB_REF)."
+            exit 1
+          fi
+
+      - name: Checkout du SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.validate.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Vérifier que le SHA est sur main
+        shell: bash
+        env:
+          SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # fetch-depth: 0 récupère toutes les branches (refs/remotes/origin/*), donc origin/main,
+          # sans avoir besoin de conserver les identifiants git (persist-credentials: false).
+          if ! git rev-parse --verify --quiet refs/remotes/origin/main > /dev/null; then
+            echo "::error::origin/main introuvable après le checkout."
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$SHA" ]]; then
+            echo "::error::Le checkout ne correspond pas au SHA demandé."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+            echo "::error::Le SHA $SHA n'est ni main ni un ancêtre de origin/main : déploiement refusé."
+            exit 1
+          fi
+          echo "SHA $SHA présent dans l'historique de origin/main ($(git rev-parse refs/remotes/origin/main))."
+
+      - name: Installer Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Installer la CLI Vercel
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g vercel@59.26.0
+          vercel --version
+
+      - name: Récupérer la configuration et les variables de production
+        shell: bash
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          for v in VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::Secret $v absent ou vide dans l'environnement production."
+              exit 1
+            fi
+          done
+          if ! vercel pull --yes --environment=production --token "$VERCEL_TOKEN" > "$RUNNER_TEMP/vercel-pull.log" 2>&1; then
+            echo "::error::vercel pull a échoué."
+            exit 1
+          fi
+          echo "vercel pull terminé."
+
+      - name: Construire (vercel build, installCommand de vercel.json)
+        shell: bash
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          vercel build --prod --token "$VERCEL_TOKEN"
+
+      - name: Déployer le build en production
+        id: deploy
+        shell: bash
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/vercel-deploy.log"
+          if ! vercel deploy --prebuilt --prod --token "$VERCEL_TOKEN" > "$log" 2>&1; then
+            echo "::error::vercel deploy a échoué."
+            exit 1
+          fi
+          # La CLI écrit l'étiquette « Production <url> » sur stderr : le log fusionne les deux flux.
+          clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
+          url="$(printf '%s\n' "$clean" | grep -E '^[[:space:]]*Production[[:space:]]+https://' \
+            | grep -Eo 'https://[A-Za-z0-9.-]+\.vercel\.app' | tail -n1 || true)"
+          if [[ -z "$url" ]]; then
+            url="$(printf '%s\n' "$clean" | grep -Eo 'https://[A-Za-z0-9-]+\.vercel\.app' | tail -n1 || true)"
+          fi
+          if [[ -z "$url" ]]; then
+            echo "::error::URL du déploiement introuvable dans la sortie de vercel deploy."
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Récupérer l'ID du déploiement et publier le résumé
+        shell: bash
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+          SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          inspect_json="$RUNNER_TEMP/vercel-inspect.json"
+          id=""
+          state=""
+          if vercel inspect "$DEPLOY_URL" --json --token "$VERCEL_TOKEN" > "$inspect_json" 2> "$RUNNER_TEMP/vercel-inspect.err"; then
+            id="$(jq -r '.id // empty' "$inspect_json")"
+            state="$(jq -r '.readyState // empty' "$inspect_json")"
+          fi
+          [[ "$id" =~ ^dpl_[A-Za-z0-9]+$ ]] || id="indisponible (vercel inspect a échoué ou format inattendu)"
+          {
+            echo "## Déploiement production Vercel"
+            echo
+            echo "| Élément | Valeur |"
+            echo "|---|---|"
+            echo "| SHA déployé | \`$SHA\` |"
+            echo "| URL du déploiement | $DEPLOY_URL |"
+            echo "| ID du déploiement | \`$id\` |"
+            echo "| État (inspect) | ${state:-inconnu} |"
+            echo "| Lancé par | @$GITHUB_ACTOR |"
+            echo "| Run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID |"
+          } >> "$GITHUB_STEP_SUMMARY"
