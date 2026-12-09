@@ -11,6 +11,7 @@ const PLATFORM_PRICING_KEYS = [
   "buyer_service_fee_fixed",
   "franchise_surplus_rate",
   "franchise_surplus_mode",
+  "payout_fee_cost",
 ] as const
 
 const PLAN_FIELDS = [
