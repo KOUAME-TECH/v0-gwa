@@ -12,6 +12,8 @@ import { requireAdminAction, requireSuperAdmin } from "@/lib/auth/require-admin"
 
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 
+import { liftLoginBan, type AuthAdmin } from "@/lib/admin/profile-deletion-server"
+
 
 
 type Ctx = { params: Promise<{ id: string }> }
@@ -288,6 +290,34 @@ export async function PATCH(request: NextRequest, context: Ctx) {
       return NextResponse.json({ error: "Utilisateur introuvable" }, { status: 404 })
     }
 
+    if (action === "unsuspend") {
+      // Profil supprimé logiquement (093) : seule « restore_profile » (/deletion) le réactive (QA P1).
+      // Colonne absente avant 093 → pas de suppression logique possible.
+      const { data: del, error: delErr } = await gate.admin
+        .from("profiles")
+        .select("deleted_at")
+        .eq("id", id)
+        .maybeSingle()
+      if (!delErr && del?.deleted_at) {
+        return NextResponse.json(
+          { error: "Profil supprimé : utilisez « Réactiver le profil supprimé ».", code: "PROFILE_SOFT_DELETED" },
+          { status: 409, headers: { "Cache-Control": "private, no-store" } },
+        )
+      }
+    }
+
+    // Réactivation : le ban de connexion posé à la suppression ou à la suspension est TOUJOURS levé,
+    // y compris si le profil n'est plus suspendu en base (état partiel après un échec précédent).
+    const liftBan = async () => {
+      const res = await liftLoginBan(gate.admin.auth.admin as AuthAdmin, id)
+      return res.ok
+        ? null
+        : NextResponse.json(
+            { error: "Profil réactivé, mais la connexion n'est pas rétablie : réessayez.", code: "LOGIN_UNBAN_FAILED", retryable: true },
+            { status: 502, headers: { "Cache-Control": "private, no-store" } },
+          )
+    }
+
     // Idempotence : déjà dans l'état cible → succès sans réécrire
     if (action === "verify" && existingProfile.is_verified === true) {
       return NextResponse.json({
@@ -311,6 +341,8 @@ export async function PATCH(request: NextRequest, context: Ctx) {
       })
     }
     if (action === "unsuspend" && existingProfile.is_suspended === false) {
+      const failed = await liftBan()
+      if (failed) return failed
       return NextResponse.json({
         success: true,
         idempotent: true,
@@ -347,6 +379,11 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 })
+    }
+
+    if (action === "unsuspend") {
+      const failed = await liftBan()
+      if (failed) return failed
     }
 
     return NextResponse.json({ success: true, idempotent: false, profile: data })

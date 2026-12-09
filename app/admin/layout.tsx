@@ -46,10 +46,10 @@ import {
 import {
   ADMIN_ROLE_LABELS,
   type AdminRole,
+  canAccessAdminPath,
   canAccessSection,
   filterNavForRole,
   isAdminRole,
-  sectionFromPath,
 } from "@/lib/auth/admin-permissions"
 import {
   hasProductAccount,
@@ -172,8 +172,8 @@ export default function AdminLayout({
 
   useEffect(() => {
     if (!adminUser) return
-    const section = sectionFromPath(pathname)
-    if (!canAccessSection(adminUser.role, section)) {
+    // Section + action exigée par le chemin (ex. /admin/profile-deletions : approbateurs seulement).
+    if (!canAccessAdminPath(adminUser.role, pathname)) {
       router.replace("/admin")
     }
   }, [adminUser, pathname, router])
@@ -390,7 +390,7 @@ export default function AdminLayout({
 
         {/* Page content */}
         <main className="p-4 md:p-6 lg:p-8">
-          {children}
+          {canAccessAdminPath(adminUser.role, pathname) ? children : null}
         </main>
       </div>
     </div>
