@@ -99,6 +99,7 @@ export type AdminAction =
   | "approve_hard_delete"
   | "reject_hard_delete"
   | "manage_deletion_hold"
+  | "restore_profile"
 
 /** Bascule des feature flags : super_admin et admin uniquement. */
 export function canToggleFeatureFlags(role: AdminRole): boolean {
@@ -153,6 +154,7 @@ const ROLE_ACTIONS: Record<AdminRole, AdminAction[]> = {
     "approve_hard_delete",
     "reject_hard_delete",
     "manage_deletion_hold",
+    "restore_profile",
   ],
   // finance_admin approuve ou refuse les purges ; il n'administre pas les
   // utilisateurs (pas de section users, pas d'initiation).
@@ -186,6 +188,7 @@ const ROLE_ACTIONS: Record<AdminRole, AdminAction[]> = {
     "mark_fake_profile",
     "soft_delete_profile",
     "request_hard_delete",
+    "restore_profile",
   ],
   moderator: ["export_products"],
 }
@@ -240,6 +243,28 @@ export function proxyEnforcedSection(pathname: string): AdminSection | null {
     }
   }
   return null
+}
+
+/**
+ * Chemins réservés à une ACTION précise en plus de leur section (QA P2 : /admin/profile-deletions
+ * relève de « dashboard », moderator et support la voyaient vide). Appliqué par le proxy (pages et
+ * API) et par le layout admin (redirection, lien masqué).
+ */
+export const ACTION_GATED_ADMIN_PATHS: readonly { base: string; action: AdminAction }[] = [
+  { base: "/admin/profile-deletions", action: "approve_hard_delete" },
+  { base: "/api/admin/profile-deletion-requests", action: "approve_hard_delete" },
+]
+
+export function requiredActionForPath(pathname: string): AdminAction | null {
+  const hit = ACTION_GATED_ADMIN_PATHS.find((p) => pathname === p.base || pathname.startsWith(`${p.base}/`))
+  return hit?.action ?? null
+}
+
+/** Section du chemin ET, le cas échéant, action exigée par ce chemin. */
+export function canAccessAdminPath(role: AdminRole, pathname: string): boolean {
+  if (!canAccessSection(role, sectionFromPath(pathname))) return false
+  const action = requiredActionForPath(pathname)
+  return action ? canPerformAdminAction(role, action) : true
 }
 
 /** Section déduite d'un pathname /admin/... */

@@ -8,7 +8,13 @@ import {
   fetchFeatureFlag,
   walletPathScope,
 } from "@/lib/feature-flags/core"
-import { canAccessSection, isAdminRole, proxyEnforcedSection } from "@/lib/auth/admin-permissions"
+import {
+  canAccessSection,
+  canPerformAdminAction,
+  isAdminRole,
+  proxyEnforcedSection,
+  requiredActionForPath,
+} from "@/lib/auth/admin-permissions"
 
 const PRIVATE_NO_STORE = "private, no-store"
 
@@ -110,10 +116,16 @@ export async function proxy(request: NextRequest) {
 
     // Matrice de rôles appliquée dès le proxy pour les sections sensibles
     // (users : finance_admin approuve les purges mais n'administre pas les comptes).
+    // + chemins réservés à une action (validation des purges : super_admin | finance_admin).
     const enforced = proxyEnforcedSection(pathname)
-    if (enforced) {
+    const requiredAction = requiredActionForPath(pathname)
+    if (enforced || requiredAction) {
       const role = (adminRole as { role?: string | null }).role
-      if (!isAdminRole(role) || !canAccessSection(role, enforced)) {
+      const allowed =
+        isAdminRole(role) &&
+        (!enforced || canAccessSection(role, enforced)) &&
+        (!requiredAction || canPerformAdminAction(role, requiredAction))
+      if (!allowed) {
         if (pathname.startsWith("/api/")) {
           return NextResponse.json(
             { error: "Accès section refusé" },
