@@ -6,6 +6,7 @@
  */
 
 import { gridContext, quoteGrid, type GridParams } from "@/lib/pricing/grid"
+import { evaluateZeroLoss, zeroLossFeesValid, type ZeroLossAdjustment, type ZeroLossOptions } from "@/lib/pricing/zero-loss"
 
 export type PricingTarget = "producer" | "cooperative"
 
@@ -35,12 +36,16 @@ export type PricingQuote = {
   buyer_service_fee: number
   seller_net_amount: number
   total_amount: number
+  /** Présent seulement si le garde-fou zéro perte est activé (options.zeroLoss) ; sinon absent. */
+  zero_loss_adjustment?: ZeroLossAdjustment
 }
 
 export type MarginSimulation = PricingQuote & {
   aggregator_fee: number
   gwa_net_margin: number
   margin_alert: boolean
+  /** Payout déduit de la marge (platform_settings.payout_fee_cost) ; absent si non fourni. Quota payout_included non modélisé. */
+  payout_fee?: number
 }
 
 export { PRICING_SEED, seedPlan } from "@/lib/pricing/published-grid"
@@ -74,6 +79,18 @@ export type QuoteOptions = {
   /** Mode "grid" : paramètres par pays (089) et pays brut du vendeur (profiles.country). */
   grid?: GridParams | null
   country?: string | null
+  /**
+   * Garde-fou zéro perte (opt-in, éteint par défaut). Frais lus de la configuration
+   * (pricing_settings, platform_settings), jamais codés. Sans effet sur les commandes réelles
+   * (tarifées par gwa_quote_pricing) tant qu'une migration SQL 094 n'existe pas.
+   */
+  zeroLoss?: ZeroLossOptions | null
+  /**
+   * Coût de payout par commande (platform_settings.payout_fee_cost) déduit de la marge simulée.
+   * Absent / null : marge historique (sans payout). Le quota payout_included de l'offre n'est PAS modélisé :
+   * le payout est compté sur chaque commande (cas « hors quota »).
+   */
+  payoutFeeCost?: number | null
 }
 
 export function normalizeSurplusMode(value: unknown): FranchiseSurplusMode {
@@ -98,7 +115,32 @@ export function derivedSurplusAmount(excess: number, commissionRate: number): nu
   return Math.floor((Math.max(0, excess) * Math.max(0, bp - 100) + 5_000) / 10_000)
 }
 
+/**
+ * Point unique de calcul du devis (modes legacy, commission_minus_1pt et grid).
+ * Le garde-fou zéro perte s'applique ici, après la commission, pour tous les modes.
+ */
 export function quotePricing(
+  plan: PricingPlanInput,
+  productPrice: number,
+  options?: QuoteOptions,
+): PricingQuote {
+  const base = baseQuote(plan, productPrice, options)
+  const zl = options?.zeroLoss
+  if (!zeroLossFeesValid(zl)) return base
+  const adj = evaluateZeroLoss(
+    { price: base.product_price, commission: base.seller_commission, buyerFee: base.buyer_service_fee },
+    zl,
+  )
+  if (!adj.applied) return { ...base, zero_loss_adjustment: adj }
+  return {
+    ...base,
+    seller_commission: adj.commission_after,
+    seller_net_amount: base.product_price - adj.commission_after,
+    zero_loss_adjustment: adj,
+  }
+}
+
+function baseQuote(
   plan: PricingPlanInput,
   productPrice: number,
   options?: QuoteOptions,
@@ -150,12 +192,15 @@ export function simulateMargin(
 ): MarginSimulation {
   const quote = quotePricing(plan, productPrice, options)
   const aggregatorFee = roundFcfa(quote.total_amount * aggregator.rate + aggregator.fixed)
-  const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee
+  const rawPayout = options?.payoutFeeCost
+  const payout = typeof rawPayout === "number" && Number.isFinite(rawPayout) && rawPayout >= 0 ? roundFcfa(rawPayout) : null
+  const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee - (payout ?? 0)
   return {
     ...quote,
     aggregator_fee: aggregatorFee,
     gwa_net_margin: gwaNetMargin,
     margin_alert: gwaNetMargin < aggregator.alertBelow,
+    ...(payout == null ? {} : { payout_fee: payout }),
   }
 }
 

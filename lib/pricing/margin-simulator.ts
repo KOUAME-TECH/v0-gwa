@@ -19,6 +19,7 @@ import {
   type PricingPlanInput,
   type QuoteOptions,
 } from "@/lib/pricing/quote"
+import type { ZeroLossOptions } from "@/lib/pricing/zero-loss"
 
 export type AggregatorSettings = { rate: number; fixed: number; alertBelow: number }
 
@@ -35,6 +36,14 @@ export type PlatformPricing = {
   country?: string | null
   /** Version simulée (ex. 2 = v2 encore en brouillon) ; absente = version en vigueur maintenant. */
   gridVersion?: number | null
+  /**
+   * platform_settings.payout_fee_cost (lecture seule) : déduit de la marge par commande du simulateur et
+   * utilisé par le garde-fou zéro perte. Absent = clé manquante en base (le simulateur le signale).
+   * Quota payout_included par offre non modélisé : le payout est compté sur chaque commande.
+   */
+  payoutFeeCost?: number | null
+  /** Garde-fou zéro perte du simulateur (opt-in, éteint par défaut). Aucun effet sur les commandes réelles. */
+  zeroLoss?: ZeroLossOptions | null
 }
 
 /** Même lecture que le SQL : nombre jsonb, ou chaîne décimale positive. Sinon null. */
@@ -54,6 +63,10 @@ export function platformPricingFromRows(
     franchiseSurplusRate: Math.max(0, parseSettingNumber(raw("franchise_surplus_rate")) ?? 0),
     // Comme le SQL : seule la chaîne exacte active la règle, tout le reste = legacy.
     surplusMode: normalizeSurplusMode(raw("franchise_surplus_mode")),
+    // Clé absente tant que platform_settings.payout_fee_cost n'est pas lue : forme inchangée.
+    ...(parseSettingNumber(raw("payout_fee_cost")) == null
+      ? {}
+      : { payoutFeeCost: Math.round(parseSettingNumber(raw("payout_fee_cost")) as number) }),
   }
 }
 
@@ -64,6 +77,8 @@ export function quoteOptionsFrom(platform: PlatformPricing): QuoteOptions {
     buyerServiceFeeFixed: platform.buyerServiceFeeFixed,
     grid: platform.grid ?? null,
     country: platform.country ?? null,
+    zeroLoss: platform.zeroLoss ?? null,
+    payoutFeeCost: platform.payoutFeeCost ?? null,
   }
 }
 
@@ -119,7 +134,8 @@ export function lossPoint(
   const cap = g ? c * thr : Number(plan.franchise_cap) || 0
   const franchise = thr > 0 && cap > 0
   const s = surplusRateFor(plan, platform)
-  const common = fixedFee - a * fixedFee - f
+  const payout = Number(platform.payoutFeeCost) > 0 ? Number(platform.payoutFeeCost) : 0
+  const common = fixedFee - a * fixedFee - f - payout
   const segments: { lo: number; hi: number; A: number; B: number }[] = franchise
     ? [
         { lo: 0, hi: thr, A: common, B: c + rb - a * (1 + rb) },
