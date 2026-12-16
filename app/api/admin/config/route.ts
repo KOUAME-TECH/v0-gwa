@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 
 /**
@@ -7,7 +8,6 @@ import { checkRateLimit } from "@/lib/security/rate-limiter"
  * Drapeaux de gouvernance, catalogue et valeurs du registre, journal unifié et intégrité des chaînes.
  * Migration 099 absente : migration_required = true (la page reste utilisable pour le coupe-circuit).
  */
-const NO_STORE = { "Cache-Control": "no-store" }
 const GOVERNANCE_FLAGS = ["config_registry", "maintenance_mode", "four_eyes_pricing", "four_eyes_payouts"]
 const JOURNALS = ["config_parameter_changes", "feature_flag_changes", "change_request_events"]
 
@@ -15,10 +15,10 @@ export async function GET() {
   try {
     const gate = await requireAdminSection("settings")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json({ error: gate.error || "Accès refusé" }, { status: gate.user ? 403 : 401, headers: NO_STORE })
+      return denyAdminAccess(gate)
     }
     const rate = await checkRateLimit("API_GENERAL", gate.user.id)
-    if (!rate.success) return NextResponse.json({ error: "Trop de requêtes" }, { status: 429, headers: NO_STORE })
+    if (!rate.success) return NextResponse.json({ error: "Trop de requêtes" }, { status: 429, headers: { "Cache-Control": "private, no-store" } })
 
     const admin = gate.admin
     const [flags, params, values, journal] = await Promise.all([
@@ -51,10 +51,10 @@ export async function GET() {
         journal: journal.data ?? [],
         integrity,
       },
-      { headers: NO_STORE },
+      { headers: { "Cache-Control": "private, no-store" } },
     )
   } catch (err) {
     console.error("[api/admin/config GET]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: NO_STORE })
+    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: { "Cache-Control": "private, no-store" } })
   }
 }

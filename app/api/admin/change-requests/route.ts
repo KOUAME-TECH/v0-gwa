@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { z } from "zod"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { fetchFeatureFlag } from "@/lib/feature-flags/core"
 import { createChangeRequest, flagForKind, mapChangeRequestError } from "@/lib/admin/four-eyes"
@@ -11,7 +12,6 @@ import { createChangeRequest, flagForKind, mapChangeRequestError } from "@/lib/a
  * POST : proposition d'une valeur de paramètre ou d'une règle de drapeau (registre allumé uniquement).
  *        Les demandes de grille et de versement naissent dans leurs routes (pricing, payouts).
  */
-const NO_STORE = { "Cache-Control": "no-store" }
 
 const isoDate = z.string().refine((v) => !Number.isNaN(Date.parse(v)), "date ISO requise")
 
@@ -47,7 +47,7 @@ export const proposeSchema = z.discriminatedUnion("kind", [
 ])
 
 function deny(gate: { user: unknown; error?: string | null }) {
-  return NextResponse.json({ error: gate.error || "Accès refusé" }, { status: gate.user ? 403 : 401, headers: NO_STORE })
+  return denyAdminAccess(gate)
 }
 
 export async function GET(request: NextRequest) {
@@ -64,28 +64,28 @@ export async function GET(request: NextRequest) {
     const { data, error } = await q
     if (error) {
       const m = mapChangeRequestError(error.message)
-      return NextResponse.json({ error: m.error, requests: [] }, { status: m.status, headers: NO_STORE })
+      return NextResponse.json({ error: m.error, requests: [] }, { status: m.status, headers: { "Cache-Control": "private, no-store" } })
     }
-    return NextResponse.json({ requests: data ?? [], me: gate.user.id, role: gate.role.role }, { headers: NO_STORE })
+    return NextResponse.json({ requests: data ?? [], me: gate.user.id, role: gate.role.role }, { headers: { "Cache-Control": "private, no-store" } })
   } catch (err) {
     console.error("[api/admin/change-requests GET]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: NO_STORE })
+    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: { "Cache-Control": "private, no-store" } })
   }
 }
 
 export async function POST(request: NextRequest) {
   try {
     const rate = await checkRateLimit("API_CREATE")
-    if (!rate.success) return NextResponse.json({ error: "Trop de requêtes" }, { status: 429, headers: NO_STORE })
+    if (!rate.success) return NextResponse.json({ error: "Trop de requêtes" }, { status: 429, headers: { "Cache-Control": "private, no-store" } })
     const gate = await requireAdminSection("settings")
     if (!gate.isAdmin || !gate.admin) return deny(gate)
     const parsed = proposeSchema.safeParse(await request.json().catch(() => null))
     if (!parsed.success) {
-      return NextResponse.json({ error: "Requête invalide", issues: parsed.error.issues.map((i) => i.message) }, { status: 400, headers: NO_STORE })
+      return NextResponse.json({ error: "Requête invalide", issues: parsed.error.issues.map((i) => i.message) }, { status: 400, headers: { "Cache-Control": "private, no-store" } })
     }
     const input = parsed.data
     if (!(await fetchFeatureFlag(flagForKind(input.kind)))) {
-      return NextResponse.json({ error: "Fonctionnalité indisponible", code: "FEATURE_DISABLED" }, { status: 404, headers: NO_STORE })
+      return NextResponse.json({ error: "Fonctionnalité indisponible", code: "FEATURE_DISABLED" }, { status: 404, headers: { "Cache-Control": "private, no-store" } })
     }
     const { kind, reason, ...rest } = input
     const target = input.kind === "config_parameter_value" ? input.key : input.flag_key
@@ -93,10 +93,10 @@ export async function POST(request: NextRequest) {
     delete payload.key
     delete payload.flag_key
     const created = await createChangeRequest(gate.admin, { kind, target_id: target, payload, reason, requested_by: gate.user.id })
-    if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status, headers: NO_STORE })
-    return NextResponse.json({ success: true, change_request_id: created.id }, { status: 201, headers: NO_STORE })
+    if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status, headers: { "Cache-Control": "private, no-store" } })
+    return NextResponse.json({ success: true, change_request_id: created.id }, { status: 201, headers: { "Cache-Control": "private, no-store" } })
   } catch (err) {
     console.error("[api/admin/change-requests POST]", err)
-    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: NO_STORE })
+    return NextResponse.json({ error: "Erreur serveur" }, { status: 500, headers: { "Cache-Control": "private, no-store" } })
   }
 }
