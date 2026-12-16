@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { z } from "zod"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import {
   ADMIN_AI_PAGE,
   adminAiEntitlements,
@@ -59,10 +60,7 @@ export async function POST(request: NextRequest) {
 
     const gate = await requireAdminSection("ai")
     if (!gate.isAdmin || !gate.role || !gate.user || !gate.supabase) {
-      return NextResponse.json(
-        { error: gate.error || "Admin requis" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate, "Admin requis")
     }
 
     const role = gate.role.role
@@ -78,12 +76,12 @@ export async function POST(request: NextRequest) {
 
     const task = parsed.data.task as AdminAiTask
     if (!canRunAdminAiTask(role, task)) {
-      return NextResponse.json(
+      return adminJson(
         {
           error: `Tâche « ${task} » non autorisée pour le rôle ${role}`,
           code: "ADMIN_AI_TASK_FORBIDDEN",
         },
-        { status: 403 },
+        403,
       )
     }
 
@@ -163,10 +161,7 @@ export async function GET() {
   try {
     const gate = await requireAdminSection("ai")
     if (!gate.isAdmin || !gate.role || !gate.user || !gate.supabase) {
-      return NextResponse.json(
-        { error: gate.error || "Admin requis" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate, "Admin requis")
     }
     const role = gate.role.role
     const usedToday = await countYellyUserMessagesToday(

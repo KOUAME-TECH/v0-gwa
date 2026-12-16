@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 
 /**
  * GET /api/admin/disputes — liste des litiges pour le back-office.
@@ -10,7 +11,7 @@ export async function GET() {
   try {
     const gate = await requireAdminSection("disputes")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json({ error: gate.error || "Accès refusé" }, { status: gate.user ? 403 : 401 })
+      return denyAdminAccess(gate)
     }
 
     const { data, error } = await gate.admin

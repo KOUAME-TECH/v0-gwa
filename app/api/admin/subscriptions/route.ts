@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { sanitizeForQuery } from "@/lib/security/validation"
@@ -15,10 +16,7 @@ export async function GET(request: NextRequest) {
 
     const gate = await requireAdminSection("subscriptions")
     if (!gate.isAdmin || !gate.admin || !gate.role) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const sp = request.nextUrl.searchParams
@@ -128,10 +126,7 @@ export async function POST(request: NextRequest) {
 
     const gate = await requireAdminSection("subscriptions")
     if (!gate.isAdmin || !gate.admin || !gate.role || !gate.user) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const body = await request.json().catch(() => null)

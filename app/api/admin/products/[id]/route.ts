@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { productStatusAfterModeration } from "@/lib/media/compress"
 
@@ -21,10 +22,7 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
     const gate = await requireAdminSection("products")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { id } = await context.params

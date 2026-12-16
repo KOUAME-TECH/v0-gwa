@@ -10,6 +10,8 @@ import {
   isSuperAdmin,
 } from "@/lib/auth/admin-permissions"
 
+export { ADMIN_NO_STORE, ADMIN_NO_STORE_VALUE, adminJson, denyAdminAccess } from "@/lib/auth/admin-response"
+
 /** Session utilisateur requise — API routes */
 export async function requireUser() {
   const supabase = await createClient()

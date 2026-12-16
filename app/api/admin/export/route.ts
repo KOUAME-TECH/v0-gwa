@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { type AdminAction } from "@/lib/auth/admin-permissions"
 import { requireAdminAction } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 
 type Entity = "users" | "orders" | "products" | "factoring"
@@ -68,10 +69,7 @@ export async function GET(request: NextRequest) {
     const exportAction: AdminAction = `export_${entity}` as AdminAction
     const gate = await requireAdminAction(exportAction)
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { table, columns } = ENTITY_CONFIG[entity]

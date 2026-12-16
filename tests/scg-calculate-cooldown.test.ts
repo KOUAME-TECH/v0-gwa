@@ -145,11 +145,15 @@ describe("POST /api/scg/calculate — cooldown 24 h", () => {
     expect(state.persisted).toEqual(["u1"])
   })
 
-  it("`force: true` d'un non-admin est ignoré : le cooldown s'applique", async () => {
+  it("`force: true` d'un non-super_admin pendant le cooldown → 403, sans écriture ni audit", async () => {
     state.latest = { model_version: "5c-v1", created_at: iso(HOUR) }
-    const res = await call({ force: true })
-    expect(res.status).toBe(429)
+    const res = await call({ force: true, reason: "Motif suffisamment long" })
+    expect(res.status).toBe(403)
+    expect((await res.json()).code).toBe("SCG_FORCE_FORBIDDEN")
     expect(state.persisted).toEqual([])
+    expect(state.aggregated).toEqual([])
+    expect(state.audits).toEqual([])
+    expect(state.rateCalls).toEqual([])
   })
 
   it("lecture du dernier snapshot en échec → 500 et aucune écriture (échec fermé)", async () => {
@@ -242,11 +246,14 @@ describe("POST /api/scg/calculate — chemin admin", () => {
     expect(state.persisted).toEqual([])
   })
 
-  it("non-admin visant un autre userId → 403", async () => {
+  it("non-admin visant un autre userId avec force → 403 SCG_FORCE_FORBIDDEN (avant le cooldown)", async () => {
     state.isAdmin = false
+    state.latest = { model_version: "5c-v1", created_at: iso(HOUR) }
     const res = await call({ userId: TARGET, force: true, reason: "Motif suffisamment long" })
     expect(res.status).toBe(403)
+    expect((await res.json()).code).toBe("SCG_FORCE_FORBIDDEN")
     expect(state.persisted).toEqual([])
+    expect(state.audits).toEqual([])
   })
 
   it("rôle admin illisible → 500 (pas d'élévation implicite)", async () => {

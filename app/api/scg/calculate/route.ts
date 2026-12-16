@@ -24,10 +24,12 @@ import { resolveClientIpOrNull } from "@/lib/security/client-ip"
  *  - cooldown : si le dernier scg_scores du profil cible est un 5c-v1 de moins de 24 h,
  *    aucune écriture : 429 + Retry-After. Le dernier snapshot est lu en service role APRÈS
  *    le contrôle de session ;
- *  - `force: true` d'un non-admin est ignoré (le cooldown s'applique) ;
- *  - `force: true` d'un admin : réservé au super_admin (sinon 403 SCG_FORCE_FORBIDDEN),
- *    motif `reason` d'au moins 10 caractères obligatoire (sinon 400 SCG_FORCE_REASON_REQUIRED),
- *    et une ligne `scg_force_recalculate` dans audit_logs avant le calcul (échec fermé).
+ *  - `force: true` est examiné AVANT le cooldown (et le rate limit membre) :
+ *    un non-super_admin (membre ou admin) reçoit 403 SCG_FORCE_FORBIDDEN,
+ *    jamais 429 SCG_COOLDOWN ; motif `reason` d'au moins 10 caractères obligatoire
+ *    (400 SCG_FORCE_REASON_REQUIRED) ; une ligne `scg_force_recalculate` dans
+ *    audit_logs avant le calcul (échec fermé). Le super_admin n'est pas bloqué
+ *    par le cooldown.
  */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -59,33 +61,13 @@ export async function POST(request: NextRequest) {
     }
     const isAdmin = !!adminRole
 
-    if (!isAdmin) {
-      const rate = await checkRateLimit("SCG_CALCULATE", user.id)
-      if (!rate.success) {
-        const retryAfter = Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000))
-        return NextResponse.json(
-          { error: "Trop de demandes de calcul. Réessayez plus tard.", code: "SCG_RATE_LIMITED", retry_after_seconds: retryAfter },
-          { status: 429, headers: { "Retry-After": String(retryAfter) } },
-        )
-      }
-    }
-
     let targetUserId = user.id
     const body = await request.json().catch(() => ({}))
 
-    if (body?.userId && body.userId !== user.id) {
-      if (!isAdmin) {
-        return NextResponse.json({ error: "Accès refusé" }, { status: 403 })
-      }
-      targetUserId = String(body.userId)
-      if (!UUID_RE.test(targetUserId)) {
-        return NextResponse.json({ error: "Profil cible invalide" }, { status: 400 })
-      }
-    }
-
-    const force = isAdmin && body?.force === true
-    if (force) {
-      if (!canForceScgRecalc((adminRole as { role?: string | null }).role)) {
+    // Contrôle `force` AVANT le cooldown : un non-super_admin ne doit jamais
+    // recevoir 429 SCG_COOLDOWN quand il demande un recalcul forcé.
+    if (body?.force === true) {
+      if (!canForceScgRecalc((adminRole as { role?: string | null } | null)?.role)) {
         return NextResponse.json(
           { error: "Recalcul forcé réservé au super administrateur.", code: "SCG_FORCE_FORBIDDEN" },
           { status: 403 },
@@ -101,6 +83,13 @@ export async function POST(request: NextRequest) {
           { status: 400 },
         )
       }
+      if (body?.userId && body.userId !== user.id) {
+        targetUserId = String(body.userId)
+        if (!UUID_RE.test(targetUserId)) {
+          return NextResponse.json({ error: "Profil cible invalide" }, { status: 400 })
+        }
+      }
+
       const { error: auditError } = await admin.from("audit_logs").insert({
         action: SCG_FORCE_AUDIT_ACTION,
         user_id: user.id,
@@ -117,6 +106,27 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Journalisation impossible, recalcul annulé" }, { status: 500 })
       }
     } else {
+      if (body?.userId && body.userId !== user.id) {
+        if (!isAdmin) {
+          return NextResponse.json({ error: "Accès refusé" }, { status: 403 })
+        }
+        targetUserId = String(body.userId)
+        if (!UUID_RE.test(targetUserId)) {
+          return NextResponse.json({ error: "Profil cible invalide" }, { status: 400 })
+        }
+      }
+
+      if (!isAdmin) {
+        const rate = await checkRateLimit("SCG_CALCULATE", user.id)
+        if (!rate.success) {
+          const retryAfter = Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000))
+          return NextResponse.json(
+            { error: "Trop de demandes de calcul. Réessayez plus tard.", code: "SCG_RATE_LIMITED", retry_after_seconds: retryAfter },
+            { status: 429, headers: { "Retry-After": String(retryAfter) } },
+          )
+        }
+      }
+
       const { data: latest, error: latestError } = await admin
         .from("scg_scores")
         .select("model_version, created_at")

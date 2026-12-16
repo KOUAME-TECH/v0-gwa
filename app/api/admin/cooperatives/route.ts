@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 
 const NO_STORE = { "Cache-Control": "private, no-store" }
 
@@ -11,10 +12,7 @@ export async function GET() {
   try {
     const gate = await requireAdminSection("cooperatives")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401, headers: NO_STORE },
-      )
+      return denyAdminAccess(gate)
     }
     const { data, error } = await gate.admin
       .from("cooperatives")

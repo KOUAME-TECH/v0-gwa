@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { releaseEscrowWithLedger } from "@/lib/orders/escrow-release"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { canReleaseFunds } from "@/lib/auth/admin-permissions"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { sendPushToUser } from "@/lib/notifications/push"
@@ -24,10 +25,7 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
     const gate = await requireAdminSection("disputes")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401 },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { id } = await context.params
@@ -107,9 +105,9 @@ export async function PATCH(request: NextRequest, context: Ctx) {
       (escrowOutcomeRaw === "release_seller" || escrowOutcomeRaw === "refund_buyer")
       && !canReleaseFunds(gate.role.role)
     ) {
-      return NextResponse.json(
+      return adminJson(
         { error: "Seuls super_admin, finance_admin et admin peuvent libérer ou rembourser des fonds" },
-        { status: 403 },
+        403,
       )
     }
 

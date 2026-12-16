@@ -9,6 +9,7 @@ import {
 } from "@/lib/auth/admin-permissions"
 
 import { requireAdminAction, requireSuperAdmin } from "@/lib/auth/require-admin"
+import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 
@@ -62,13 +63,7 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
       if (!gate.isAdmin || !gate.admin) {
 
-        return NextResponse.json(
-
-          { error: gate.error || "Accès refusé" },
-
-          { status: gate.user ? 403 : 401 },
-
-        )
+        return denyAdminAccess(gate)
 
       }
 
@@ -132,11 +127,11 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
         if (existingRole.role === "super_admin") {
 
-          return NextResponse.json(
+          return adminJson(
 
             { error: "Impossible de révoquer un super administrateur via l'interface" },
 
-            { status: 403 },
+            403,
 
           )
 
@@ -254,13 +249,7 @@ export async function PATCH(request: NextRequest, context: Ctx) {
 
     if (!gate.isAdmin || !gate.admin) {
 
-      return NextResponse.json(
-
-        { error: gate.error || "Accès refusé" },
-
-        { status: gate.user ? 403 : 401 },
-
-      )
+      return denyAdminAccess(gate)
 
     }
 

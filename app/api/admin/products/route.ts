@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
+import { denyAdminAccess } from "@/lib/auth/admin-response"
 import {
   ADMIN_PRODUCTS_PAGE_SIZE,
   ADMIN_PRODUCTS_SEARCH_LIMIT,
@@ -25,10 +26,7 @@ export async function GET(request: NextRequest) {
   try {
     const gate = await requireAdminSection("products")
     if (!gate.isAdmin || !gate.admin) {
-      return NextResponse.json(
-        { error: gate.error || "Accès refusé" },
-        { status: gate.user ? 403 : 401, headers: NO_STORE },
-      )
+      return denyAdminAccess(gate)
     }
 
     const { status, type, page, q } = parseAdminProductsQuery(request.nextUrl.searchParams)
