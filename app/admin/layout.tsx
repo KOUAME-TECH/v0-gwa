@@ -56,6 +56,11 @@ import {
   productEspaceLabel,
   productEspacePath,
 } from "@/lib/auth/dual-identity"
+import { parseBackofficeFlags, allBackofficeFlagsOff, type BackofficeFlags } from "@/lib/feature-flags/backoffice"
+import { ADMIN_MFA_PATH, graceDaysLeft, type AdminMfaDecision } from "@/lib/auth/admin-mfa"
+import { navGroupsForRole } from "@/lib/admin/nav-groups"
+import { BackofficeFlagsProvider } from "@/components/admin/backoffice-context"
+import { AdminCommandPalette } from "@/components/admin/command-palette"
 
 const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   Dashboard: LayoutDashboard,
@@ -97,6 +102,9 @@ export default function AdminLayout({
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null)
   const [loading, setLoading] = useState(true)
   const [supportOpenCount, setSupportOpenCount] = useState(0)
+  // Lot B : drapeaux (tous éteints par défaut) et état MFA renvoyés par /api/auth/admin-status.
+  const [backoffice, setBackoffice] = useState<BackofficeFlags>(allBackofficeFlagsOff())
+  const [mfa, setMfa] = useState<AdminMfaDecision | null>(null)
   const pathname = usePathname()
   const router = useRouter()
 
@@ -138,6 +146,9 @@ export default function AdminLayout({
 
         if (!isMounted) return
 
+        setBackoffice(parseBackofficeFlags(status.backoffice))
+        setMfa(status.mfa && typeof status.mfa === "object" ? (status.mfa as AdminMfaDecision) : null)
+
         setAdminUser({
           id: user.id,
           email: user.email || "",
@@ -178,7 +189,14 @@ export default function AdminLayout({
     }
   }, [adminUser, pathname, router])
 
+  // B1 (#106) : drapeau admin_mfa_required allumé et session non conforme → écran MFA.
+  const mfaBlocked = mfa?.blocked === true
+  useEffect(() => {
+    if (mfaBlocked && pathname !== ADMIN_MFA_PATH) router.replace(ADMIN_MFA_PATH)
+  }, [mfaBlocked, pathname, router])
+
   const navigation = filterNavForRole(adminUser?.role ?? "support")
+  const navGroups = backoffice.admin_nav_v2 ? navGroupsForRole(adminUser?.role ?? "support") : null
   const canOpenSettings = adminUser ? canAccessSection(adminUser.role, "settings") : false
 
   const handleLogout = async () => {
@@ -239,6 +257,43 @@ export default function AdminLayout({
 
           {/* Navigation */}
           <ScrollArea className="flex-1 px-3 py-4">
+            {navGroups ? (
+              <nav aria-label="Menu du back-office" className="space-y-4">
+                {navGroups.map((group) => (
+                  <div key={group.id} role="group" aria-labelledby={`nav-group-${group.id}`}>
+                    <p id={`nav-group-${group.id}`} className="px-3 pb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      {group.label}
+                    </p>
+                    <ul className="space-y-1">
+                      {group.items.map((item) => {
+                        const isActive =
+                          pathname === item.href || (item.href !== "/admin" && pathname.startsWith(`${item.href}/`))
+                        return (
+                          <li key={item.href}>
+                            <Link
+                              href={item.href}
+                              aria-current={isActive ? "page" : undefined}
+                              className={cn(
+                                "flex min-h-10 items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F5C2E]",
+                                isActive ? "bg-[#2F7D32] text-white" : "text-foreground/80 hover:bg-muted hover:text-foreground",
+                              )}
+                              onClick={() => setSidebarOpen(false)}
+                            >
+                              <span className="flex-1">{item.label}</span>
+                              {item.section === "support" && supportOpenCount > 0 && (
+                                <span className="min-w-[1.25rem] h-5 px-1.5 rounded-full text-[10px] font-bold flex items-center justify-center bg-[#F39A1F] text-black">
+                                  {supportOpenCount > 99 ? "99+" : supportOpenCount}
+                                </span>
+                              )}
+                            </Link>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </nav>
+            ) : (
             <nav className="space-y-1">
               {navigation.map((item) => {
                 const Icon = NAV_ICONS[item.name] ?? LayoutDashboard
@@ -273,6 +328,7 @@ export default function AdminLayout({
                 )
               })}
             </nav>
+            )}
           </ScrollArea>
 
           {/* User section — séparé du compte métier */}
@@ -334,6 +390,7 @@ export default function AdminLayout({
           </Button>
 
           <div className="flex-1" />
+          {backoffice.admin_nav_v2 ? <AdminCommandPalette role={adminUser.role} /> : null}
 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -390,7 +447,22 @@ export default function AdminLayout({
 
         {/* Page content */}
         <main className="p-4 md:p-6 lg:p-8">
-          {canAccessAdminPath(adminUser.role, pathname) ? children : null}
+          {mfa?.status === "grace" ? (
+            <div role="status" className="mb-4 rounded-lg border border-[#F39A1F] bg-[#FFF4E0] px-4 py-3 text-sm text-black">
+              MFA obligatoire pour les comptes admin : il vous reste {graceDaysLeft(mfa.graceUntil)} jour(s) pour{" "}
+              <Link href={ADMIN_MFA_PATH} className="font-semibold underline">
+                configurer votre application d’authentification
+              </Link>
+              .
+            </div>
+          ) : null}
+          <BackofficeFlagsProvider value={backoffice}>
+            {mfaBlocked && pathname !== ADMIN_MFA_PATH
+              ? null
+              : canAccessAdminPath(adminUser.role, pathname)
+                ? children
+                : null}
+          </BackofficeFlagsProvider>
         </main>
       </div>
     </div>
