@@ -1,0 +1,111 @@
+scen,plan,code,panier,abo,comm,buyer,payin,payout,payout_case,margin,included
+S3 3%+100 (réglage prod actuel),Graine,FREE,30000,0,2700,250,1008,300,hors quota (300 F),1642,0
+S3 3%+100 (réglage prod actuel),Graine,FREE,100000,0,9000,250,3108,300,hors quota (300 F),5842,0
+S3 3%+100 (réglage prod actuel),Graine,FREE,500000,0,41330,250,15108,300,hors quota (300 F),26172,0
+S3 3%+100 (réglage prod actuel),Graine,FREE,1000000,0,81330,250,30108,300,hors quota (300 F),51172,0
+S3 3%+100 (réglage prod actuel),Graine,FREE,2000000,0,161330,250,60108,300,hors quota (300 F),101172,0
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,30000,3000,2400,250,1008,300,hors quota (300 F),1342,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,30000,3000,2400,250,1008,0,dans quota (0 F),1642,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,100000,3000,8000,250,3108,300,hors quota (300 F),4842,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,100000,3000,8000,250,3108,0,dans quota (0 F),5142,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,500000,3000,38120,250,15108,300,hors quota (300 F),22962,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,500000,3000,38120,250,15108,0,dans quota (0 F),23262,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,1000000,3000,73120,250,30108,300,hors quota (300 F),42962,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,1000000,3000,73120,250,30108,0,dans quota (0 F),43262,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,2000000,3000,143120,250,60108,300,hors quota (300 F),82962,3
+S3 3%+100 (réglage prod actuel),Pousse,STARTER,2000000,3000,143120,250,60108,0,dans quota (0 F),83262,3
+S3 3%+100 (réglage prod actuel),Récolte,PRO,30000,8000,2100,250,1008,300,hors quota (300 F),1042,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,30000,8000,2100,250,1008,0,dans quota (0 F),1342,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,100000,8000,7000,250,3108,300,hors quota (300 F),3842,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,100000,8000,7000,250,3108,0,dans quota (0 F),4142,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,500000,8000,35000,250,15108,300,hors quota (300 F),19842,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,500000,8000,35000,250,15108,0,dans quota (0 F),20142,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,1000000,8000,66420,250,30108,300,hors quota (300 F),36262,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,1000000,8000,66420,250,30108,0,dans quota (0 F),36562,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,2000000,8000,126420,250,60108,300,hors quota (300 F),66262,99
+S3 3%+100 (réglage prod actuel),Récolte,PRO,2000000,8000,126420,250,60108,0,dans quota (0 F),66562,99
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,30000,8000,2100,250,1008,300,hors quota (300 F),1042,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,30000,8000,2100,250,1008,0,dans quota (0 F),1342,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,100000,8000,7000,250,3108,300,hors quota (300 F),3842,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,100000,8000,7000,250,3108,0,dans quota (0 F),4142,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,500000,8000,35000,250,15108,300,hors quota (300 F),19842,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,500000,8000,35000,250,15108,0,dans quota (0 F),20142,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,1000000,8000,65000,250,30108,300,hors quota (300 F),34842,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,1000000,8000,65000,250,30108,0,dans quota (0 F),35142,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,2000000,8000,125000,250,60108,300,hors quota (300 F),64842,5
+S3 3%+100 (réglage prod actuel),Coopérative,COOP_START,2000000,8000,125000,250,60108,0,dans quota (0 F),65142,5
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,30000,20000,1800,250,1008,300,hors quota (300 F),742,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,30000,20000,1800,250,1008,0,dans quota (0 F),1042,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,100000,20000,6000,250,3108,300,hors quota (300 F),2842,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,100000,20000,6000,250,3108,0,dans quota (0 F),3142,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,500000,20000,30000,250,15108,300,hors quota (300 F),14842,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,500000,20000,30000,250,15108,0,dans quota (0 F),15142,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,1000000,20000,60000,250,30108,300,hors quota (300 F),29842,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,1000000,20000,60000,250,30108,0,dans quota (0 F),30142,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,2000000,20000,110000,250,60108,300,hors quota (300 F),49842,99
+S3 3%+100 (réglage prod actuel),Union,COOP_PRO,2000000,20000,110000,250,60108,0,dans quota (0 F),50142,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,30000,0,1500,250,1008,300,hors quota (300 F),442,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,30000,0,1500,250,1008,0,dans quota (0 F),742,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,100000,0,5000,250,3108,300,hors quota (300 F),1842,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,100000,0,5000,250,3108,0,dans quota (0 F),2142,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,500000,0,25000,250,15108,300,hors quota (300 F),9842,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,500000,0,25000,250,15108,0,dans quota (0 F),10142,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,1000000,0,50000,250,30108,300,hors quota (300 F),19842,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,1000000,0,50000,250,30108,0,dans quota (0 F),20142,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,2000000,0,100000,250,60108,300,hors quota (300 F),39842,99
+S3 3%+100 (réglage prod actuel),Fédération,COOP_ENTERPRISE,2000000,0,100000,250,60108,0,dans quota (0 F),40142,99
+S6 6%+100 (plafond public non vérifié),Graine,FREE,30000,0,2700,250,1915,300,hors quota (300 F),735,0
+S6 6%+100 (plafond public non vérifié),Graine,FREE,100000,0,9000,250,6115,300,hors quota (300 F),2835,0
+S6 6%+100 (plafond public non vérifié),Graine,FREE,500000,0,41330,250,30115,300,hors quota (300 F),11165,0
+S6 6%+100 (plafond public non vérifié),Graine,FREE,1000000,0,81330,250,60115,300,hors quota (300 F),21165,0
+S6 6%+100 (plafond public non vérifié),Graine,FREE,2000000,0,161330,250,120115,300,hors quota (300 F),41165,0
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,30000,3000,2400,250,1915,300,hors quota (300 F),435,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,30000,3000,2400,250,1915,0,dans quota (0 F),735,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,100000,3000,8000,250,6115,300,hors quota (300 F),1835,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,100000,3000,8000,250,6115,0,dans quota (0 F),2135,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,500000,3000,38120,250,30115,300,hors quota (300 F),7955,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,500000,3000,38120,250,30115,0,dans quota (0 F),8255,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,1000000,3000,73120,250,60115,300,hors quota (300 F),12955,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,1000000,3000,73120,250,60115,0,dans quota (0 F),13255,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,2000000,3000,143120,250,120115,300,hors quota (300 F),22955,3
+S6 6%+100 (plafond public non vérifié),Pousse,STARTER,2000000,3000,143120,250,120115,0,dans quota (0 F),23255,3
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,30000,8000,2100,250,1915,300,hors quota (300 F),135,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,30000,8000,2100,250,1915,0,dans quota (0 F),435,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,100000,8000,7000,250,6115,300,hors quota (300 F),835,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,100000,8000,7000,250,6115,0,dans quota (0 F),1135,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,500000,8000,35000,250,30115,300,hors quota (300 F),4835,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,500000,8000,35000,250,30115,0,dans quota (0 F),5135,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,1000000,8000,66420,250,60115,300,hors quota (300 F),6255,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,1000000,8000,66420,250,60115,0,dans quota (0 F),6555,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,2000000,8000,126420,250,120115,300,hors quota (300 F),6255,99
+S6 6%+100 (plafond public non vérifié),Récolte,PRO,2000000,8000,126420,250,120115,0,dans quota (0 F),6555,99
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,30000,8000,2100,250,1915,300,hors quota (300 F),135,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,30000,8000,2100,250,1915,0,dans quota (0 F),435,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,100000,8000,7000,250,6115,300,hors quota (300 F),835,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,100000,8000,7000,250,6115,0,dans quota (0 F),1135,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,500000,8000,35000,250,30115,300,hors quota (300 F),4835,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,500000,8000,35000,250,30115,0,dans quota (0 F),5135,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,1000000,8000,65000,250,60115,300,hors quota (300 F),4835,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,1000000,8000,65000,250,60115,0,dans quota (0 F),5135,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,2000000,8000,125000,250,120115,300,hors quota (300 F),4835,5
+S6 6%+100 (plafond public non vérifié),Coopérative,COOP_START,2000000,8000,125000,250,120115,0,dans quota (0 F),5135,5
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,30000,20000,1800,250,1915,300,hors quota (300 F),-165,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,30000,20000,1800,250,1915,0,dans quota (0 F),135,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,100000,20000,6000,250,6115,300,hors quota (300 F),-165,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,100000,20000,6000,250,6115,0,dans quota (0 F),135,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,500000,20000,30000,250,30115,300,hors quota (300 F),-165,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,500000,20000,30000,250,30115,0,dans quota (0 F),135,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,1000000,20000,60000,250,60115,300,hors quota (300 F),-165,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,1000000,20000,60000,250,60115,0,dans quota (0 F),135,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,2000000,20000,110000,250,120115,300,hors quota (300 F),-10165,99
+S6 6%+100 (plafond public non vérifié),Union,COOP_PRO,2000000,20000,110000,250,120115,0,dans quota (0 F),-9865,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,30000,0,1500,250,1915,300,hors quota (300 F),-465,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,30000,0,1500,250,1915,0,dans quota (0 F),-165,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,100000,0,5000,250,6115,300,hors quota (300 F),-1165,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,100000,0,5000,250,6115,0,dans quota (0 F),-865,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,500000,0,25000,250,30115,300,hors quota (300 F),-5165,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,500000,0,25000,250,30115,0,dans quota (0 F),-4865,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,1000000,0,50000,250,60115,300,hors quota (300 F),-10165,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,1000000,0,50000,250,60115,0,dans quota (0 F),-9865,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,2000000,0,100000,250,120115,300,hors quota (300 F),-20165,99
+S6 6%+100 (plafond public non vérifié),Fédération,COOP_ENTERPRISE,2000000,0,100000,250,120115,0,dans quota (0 F),-19865,99
