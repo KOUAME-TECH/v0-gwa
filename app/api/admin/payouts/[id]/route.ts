@@ -1,8 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
-import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { validateManualPayoutUpdate } from "@/lib/wallet/manual-payout-admin"
+import { fetchFeatureFlag } from "@/lib/feature-flags/core"
+import { FOUR_EYES_PAYOUTS_FLAG, createChangeRequest } from "@/lib/admin/four-eyes"
 
 type Context = { params: Promise<{ id: string }> }
 
@@ -15,7 +16,10 @@ export async function PATCH(request: NextRequest, context: Context) {
 
     const gate = await requireAdminSection("finances")
     if (!gate.isAdmin || !gate.admin || !gate.user) {
-      return denyAdminAccess(gate)
+      return NextResponse.json(
+        { error: gate.error || "Accès refusé" },
+        { status: gate.user ? 403 : 401 },
+      )
     }
 
     const { id } = await context.params
@@ -58,6 +62,21 @@ export async function PATCH(request: NextRequest, context: Context) {
       return NextResponse.json({ error: "Indiquez le motif de l’échec" }, { status: 400 })
     }
 
+    // D4 (#105) : avec four_eyes_payouts, le passage à « payé » devient une demande qu'une AUTRE
+    // personne (super_admin | finance_admin, ≠ processing_by) approuve ; l'approbation appelle la même
+    // RPC avec l'approbateur comme acteur. Drapeau éteint (défaut) : flux historique inchangé.
+    if (status === "paid" && (await fetchFeatureFlag(FOUR_EYES_PAYOUTS_FLAG))) {
+      const created = await createChangeRequest(gate.admin, {
+        kind: "payout_mark_paid",
+        target_id: id,
+        payload: { payout_reference: reference, notes: notes || null },
+        reason: notes && notes.length >= 3 ? notes.slice(0, 500) : "Versement effectué, référence " + reference.slice(0, 128),
+        requested_by: gate.user.id,
+      })
+      if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status })
+      return NextResponse.json({ pending: true, change_request_id: created.id }, { status: 202 })
+    }
+
     // The RPC rechecks this transition under a row lock and remains authoritative during races.
     const { data, error } = await gate.admin.rpc("admin_update_manual_payout", {
       p_request_id: id,
@@ -86,7 +105,7 @@ export async function PATCH(request: NextRequest, context: Context) {
         return NextResponse.json({ error: "La référence ne peut pas dépasser 128 caractères" }, { status: 400 })
       }
       if (/finance admin/i.test(error.message)) {
-        return adminJson({ error: "Accès finance refusé" }, 403)
+        return NextResponse.json({ error: "Accès finance refusé" }, { status: 403 })
       }
       console.error("[api/admin/payouts PATCH]", error.message)
       return NextResponse.json({ error: "Mise à jour impossible" }, { status: 400 })
