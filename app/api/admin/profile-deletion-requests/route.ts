@@ -8,10 +8,12 @@ import {
   assertDistinctApprover,
   canApproveProfileDeletion,
   decideDeletionBodySchema,
+  isApprovalExpired,
 } from "@/lib/admin/profile-deletion"
 import {
   NO_STORE,
   executeHardDelete,
+  expireApproval,
   profileDeletionAvailability,
   profileDeletionUnavailableResponse,
   writeDeletionAudit,
@@ -23,7 +25,7 @@ function json(body: Record<string, unknown>, status = 200) {
 }
 
 const REQUEST_COLUMNS =
-  "id, target_user_id, kind, status, initiated_by, initiated_at, approved_by, approved_at, pseudo_id, origin, reason_code, grace_until, attempt_count, last_error, last_attempt_at"
+  "id, target_user_id, kind, status, initiated_by, initiated_at, approved_by, approved_at, approval_valid_until, approval_round, escalated_at, alert_code, pseudo_id, origin, reason_code, grace_until, attempt_count, last_error, last_attempt_at"
 
 /** Fin de grâce non atteinte (fail-closed : date absente ou illisible = non atteinte). */
 function graceActive(graceUntil: string | null | undefined): boolean {
@@ -54,6 +56,8 @@ export async function GET() {
     const g = await approverGate()
     if ("res" in g) return g.res
     const admin = g.gate.admin
+    // Expirations : réouverture immédiate, alerte, escalade à 30 j (avis Juridique B).
+    await admin.rpc("gwa_process_approval_expirations")
     const { data, error } = await admin
       .from("profile_deletion_requests")
       .select(REQUEST_COLUMNS)
@@ -113,7 +117,7 @@ export async function POST(request: NextRequest) {
       .eq("id", body.requestId)
       .maybeSingle()
     if (reqError || !reqRow || reqRow.kind !== "hard") return json({ error: "Demande introuvable" }, 404)
-    const req = reqRow as DeletionRequestRow
+    let req = reqRow as DeletionRequestRow
     const distinct = assertDistinctApprover(req.initiated_by, actor)
     if (distinct) return json({ error: distinct }, 403)
 
@@ -147,6 +151,13 @@ export async function POST(request: NextRequest) {
       if (upError) return json({ error: "Mise à jour impossible" }, 500)
       if (!upd?.length) return json({ error: "Cette demande a changé entre-temps." }, 409)
       return json({ ok: true, message: "Demande de purge refusée." })
+    }
+
+    // Approbation expirée : réouverture avant décision (nouvelle tâche d'approbation).
+    if (req.status === "approved" && isApprovalExpired(req.approved_at, Date.now(), req.grace_until, req.approval_valid_until)) {
+      await expireApproval(admin, req)
+      const { data: again } = await admin.from("profile_deletion_requests").select(REQUEST_COLUMNS).eq("id", req.id).maybeSingle()
+      if (again) req = again as DeletionRequestRow
     }
 
     // approve_hard_delete : pending → approved (prise atomique), ou reprise d'un approved non exécuté.

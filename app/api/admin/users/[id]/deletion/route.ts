@@ -134,6 +134,25 @@ export async function POST(request: NextRequest, context: Ctx) {
     if (!canPerformAdminAction(role, required)) return json({ error: "Accès refusé" }, 403)
     // Toujours « gwa » (30 j) depuis le back-office, même pour le motif user_request (QA P2).
     const origin = originForAdminRequest()
+    // QA P2.9 / avis Juridique 1 : motif user_request seulement avec une demande traçable
+    // (canal, date de réception, référence de la vérification d'identité).
+    const trace =
+      body.action === "soft_delete" || body.action === "request_hard_delete"
+        ? {
+            request_channel: body.request_channel ?? null,
+            request_received_at: body.request_received_at ?? null,
+            identity_check_ref: body.identity_check_ref ?? null,
+          }
+        : { request_channel: null, request_received_at: null, identity_check_ref: null }
+    if (
+      body.reason_code === "user_request" &&
+      (!trace.request_channel || !trace.request_received_at || !trace.identity_check_ref)
+    ) {
+      return json(
+        { error: "Motif « demande de l'utilisateur » : indiquez le canal, la date de réception et la référence de vérification d'identité.", code: "USER_REQUEST_TRACE_REQUIRED" },
+        400,
+      )
+    }
 
     // Journal avant l'action (fail-closed).
     if (!(await writeDeletionAudit(gate.admin, { action: body.action, actor, target: targetId, reason_code: body.reason_code, metadata: { origin } }))) {
@@ -165,6 +184,7 @@ export async function POST(request: NextRequest, context: Ctx) {
         status: "executed",
         origin,
         reason_code: body.reason_code,
+        ...trace,
         initiated_by: actor,
         executed_at: new Date().toISOString(),
         grace_until: graceUntil ?? null,
@@ -185,6 +205,7 @@ export async function POST(request: NextRequest, context: Ctx) {
         status: "pending",
         origin,
         reason_code: body.reason_code,
+        ...trace,
         initiated_by: actor,
         grace_until: graceUntil ?? null,
       })
