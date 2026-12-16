@@ -32,7 +32,7 @@ jobs:
     # Toute modification de cette liste passe par une PR revue.
     # Si la condition est fausse, le job est « skipped » ; l'étape de vérification
     # ci-dessous échoue explicitement si le job s'exécute malgré tout.
-    if: github.ref == 'refs/heads/main' && github.actor == 'MYSTERE-arch'
+    if: github.ref == 'refs/heads/main' && github.actor == 'MYSTERE-arch' && github.triggering_actor == 'MYSTERE-arch'
     # Secrets lus depuis l'environment « production » (noms insensibles à la casse).
     environment: production
     timeout-minutes: 30
@@ -45,6 +45,8 @@ jobs:
         shell: bash
         env:
           ACTOR: ${{ github.actor }}
+          # Personne qui a déclenché cette tentative : diffère de github.actor lors d'une relance.
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           set -euo pipefail
           # Liste blanche codée en dur : MYSTERE-arch uniquement (modifier via PR).
@@ -52,11 +54,15 @@ jobs:
             echo "::error::@$ACTOR n'est pas autorisé à déployer en production (liste blanche : MYSTERE-arch)."
             exit 1
           fi
+          if [[ "$TRIGGERING_ACTOR" != "MYSTERE-arch" ]]; then
+            echo "::error::@$TRIGGERING_ACTOR a déclenché cette tentative (relance comprise) sans être autorisé (liste blanche : MYSTERE-arch)."
+            exit 1
+          fi
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
             echo "::error::Ce workflow doit être lancé depuis la branche main (référence utilisée : $GITHUB_REF)."
             exit 1
           fi
-          echo "Lancé par @$ACTOR depuis $GITHUB_REF : autorisé."
+          echo "Lancé par @$ACTOR (tentative déclenchée par @$TRIGGERING_ACTOR) depuis $GITHUB_REF : autorisé."
 
       - name: Valider les entrées et la référence du workflow
         id: validate

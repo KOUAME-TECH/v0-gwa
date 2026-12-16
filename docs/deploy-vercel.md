@@ -15,9 +15,11 @@ privé d'organisation (Free, Pro ou Team : reviewers requis réservés aux repos
 Les protections restantes sont :
 
 1. **Lancement manuel** (`workflow_dispatch`) par une personne qui a le droit `write` sur le repo.
-2. **Liste blanche codée en dur** : `github.actor == 'MYSTERE-arch'` uniquement, au niveau du job
-   (`if:`) et dans une étape qui échoue explicitement. **Modifier cette liste passe par une PR revue.**
-   Elle remplace les reviewers requis.
+2. **Liste blanche codée en dur** : `github.actor == 'MYSTERE-arch'` **et**
+   `github.triggering_actor == 'MYSTERE-arch'`, au niveau du job (`if:`) et dans une étape qui
+   échoue explicitement. `triggering_actor` est la personne qui a déclenché la tentative en cours,
+   relance d'un run comprise : relancer un run ne permet donc pas de contourner la liste.
+   **Modifier cette liste passe par une PR revue.** Elle remplace les reviewers requis.
 3. **Branche `main` seule** : `if: github.ref == 'refs/heads/main'` au niveau du job, plus le même
    contrôle en étape. La définition du workflow exécutée vient donc de `main`.
 4. **Contrôle d'ancêtre** : le SHA doit être `main` ou un ancêtre de `origin/main`
