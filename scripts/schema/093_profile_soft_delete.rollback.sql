@@ -18,7 +18,8 @@ DROP FUNCTION IF EXISTS public.gwa_pseudonym_retention_years();
 DROP TABLE IF EXISTS public.profile_storage_erasure_queue;
 DROP TABLE IF EXISTS public.profile_deletion_markers;
 -- Policies storage.objects / realtime.messages : retirées seulement si l'exécutant en a le droit,
--- sinon NOTICE (les retirer alors avec 093b_storage_policies.rollback.sql, rôle habilité).
+-- sinon NOTICE (les retirer alors avec 093b_storage.rollback.sql ou 093b_realtime.rollback.sql,
+-- par le propriétaire de la table).
 DO $ext$
 DECLARE t text;
 BEGIN
@@ -30,7 +31,7 @@ BEGIN
       EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_update ON %s', t);
       EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON %s', t);
     EXCEPTION WHEN insufficient_privilege THEN
-      RAISE NOTICE '093 ROLLBACK AVERTISSEMENT : policies de garde laissées sur % (droit insuffisant) — exécuter 093b_storage_policies.rollback.sql avec un rôle habilité', t;
+      RAISE NOTICE '093 ROLLBACK AVERTISSEMENT : policies de garde laissées sur % (droit insuffisant) — exécuter % avec le propriétaire de la table', t, CASE WHEN t = 'storage.objects' THEN '093b_storage.rollback.sql' ELSE '093b_realtime.rollback.sql' END;
     END;
   END LOOP;
 END

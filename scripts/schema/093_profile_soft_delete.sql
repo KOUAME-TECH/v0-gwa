@@ -1131,11 +1131,15 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   request_id uuid NOT NULL,
   pseudo_id uuid,
-  event_code text NOT NULL CHECK (event_code IN ('APPROVAL_EXPIRED', 'APPROVAL_REOPENED', 'REAPPROVED', 'ALERT_RESPONSIBLE', 'ESCALATED_SUPER_ADMIN', 'ANONYMIZED_FALLBACK', 'LIMITED_PROCESSING', 'PURGE_CLAIMED', 'PURGE_ABORTED_STATE_CHANGED', 'AUTH_IDENTITY_ANONYMIZED')),
+  event_code text NOT NULL CHECK (event_code IN ('APPROVAL_EXPIRED', 'APPROVAL_REOPENED', 'REAPPROVED', 'ALERT_RESPONSIBLE', 'ESCALATED_SUPER_ADMIN', 'ANONYMIZED_FALLBACK', 'LIMITED_PROCESSING', 'PURGE_CLAIMED', 'PURGE_ABORTED_STATE_CHANGED', 'AUTH_IDENTITY_ANONYMIZED', 'AUTH_USER_DELETED_SQL')),
   actor uuid,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_profile_deletion_events_request ON public.profile_deletion_events (request_id, created_at);
+-- QA @763432a : trace de la suppression SQL du compte auth (le DELETE SQL n'écrit pas l'audit GoTrue « user deleted »).
+ALTER TABLE public.profile_deletion_events DROP CONSTRAINT IF EXISTS profile_deletion_events_event_code_check;
+ALTER TABLE public.profile_deletion_events ADD CONSTRAINT profile_deletion_events_event_code_check
+  CHECK (event_code IN ('APPROVAL_EXPIRED', 'APPROVAL_REOPENED', 'REAPPROVED', 'ALERT_RESPONSIBLE', 'ESCALATED_SUPER_ADMIN', 'ANONYMIZED_FALLBACK', 'LIMITED_PROCESSING', 'PURGE_CLAIMED', 'PURGE_ABORTED_STATE_CHANGED', 'AUTH_IDENTITY_ANONYMIZED', 'AUTH_USER_DELETED_SQL'));
 ALTER TABLE public.profile_deletion_events ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.profile_deletion_events FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT, INSERT ON TABLE public.profile_deletion_events TO service_role;
@@ -1798,6 +1802,7 @@ GRANT EXECUTE ON FUNCTION public.gwa_release_purge_claim(uuid) TO service_role;
 -- demande puis le profil, revérifie que la demande est toujours approved (non cancelled), réclamée,
 -- et que profil, gels et litiges n'ont pas changé, puis supprime le compte auth dans la MÊME
 -- transaction. Retour : DELETED, ALREADY_DELETED, ou le code de refus (rien n'est supprimé).
+-- QA @763432a : met aussi les fichiers Storage en file d'effacement et journalise AUTH_USER_DELETED_SQL.
 CREATE OR REPLACE FUNCTION public.gwa_execute_claimed_purge(p_request uuid)
 RETURNS text
 LANGUAGE plpgsql
@@ -1807,9 +1812,10 @@ AS $$
 DECLARE
   v_target uuid;
   v_claimed timestamptz;
+  v_pseudo uuid;
   v_code text;
 BEGIN
-  SELECT target_user_id, purge_claimed_at INTO v_target, v_claimed
+  SELECT target_user_id, purge_claimed_at, pseudo_id INTO v_target, v_claimed, v_pseudo
   FROM public.profile_deletion_requests WHERE id = p_request FOR UPDATE;
   IF NOT FOUND THEN
     RETURN 'REQUEST_MISMATCH';
@@ -1829,7 +1835,17 @@ BEGIN
     INSERT INTO public.profile_deletion_events (request_id, event_code) VALUES (p_request, 'PURGE_ABORTED_STATE_CHANGED');
     RETURN v_code;
   END IF;
+  -- QA @763432a P2 : fichiers Storage du compte mis en file d'effacement, même mécanisme que le repli
+  -- (profile_storage_erasure_queue ; l'API supprime ensuite avec le client Storage service_role).
+  -- Préfixe = uuid, aucune donnée personnelle. Purge dure = profil sans écriture comptable : tous les buckets.
+  INSERT INTO public.profile_storage_erasure_queue (user_id, bucket_id, prefix, request_id)
+  SELECT v_target, b.bucket_id, v_target::text || '/', p_request
+  FROM unnest(ARRAY['kyc-documents', 'avatars', 'products', 'posts', 'community', 'cooperatives', 'chat-media', 'documents', 'orders']) AS b(bucket_id)
+  ON CONFLICT (user_id, bucket_id, prefix) DO UPDATE SET status = 'pending', done_at = NULL, last_error = NULL;
   DELETE FROM auth.users WHERE id = v_target;
+  -- QA @763432a : le DELETE SQL sur auth.users n'écrit pas l'entrée d'audit GoTrue « user deleted ».
+  -- Trace dans le journal du flux (request_id, pseudo_id aléatoire) : aucune PII, aucun user_id en clair.
+  INSERT INTO public.profile_deletion_events (request_id, pseudo_id, event_code) VALUES (p_request, v_pseudo, 'AUTH_USER_DELETED_SQL');
   RETURN 'DELETED';
 END;
 $$;
@@ -1841,8 +1857,9 @@ GRANT EXECUTE ON FUNCTION public.gwa_execute_claimed_purge(uuid) TO service_role
 --      n'est membre d'aucun des deux (ni ADMIN ni SET), et CREATE POLICY exige d'être propriétaire.
 --      Les policies ne sont posées ici QUE si l'exécutant est propriétaire ou membre du rôle
 --      propriétaire (pg_has_role … 'USAGE') ; sinon RAISE NOTICE, sans faire échouer 093.
---      Elles sont alors posées par le script séparé 093b_storage_policies.sql, exécuté par un rôle
---      habilité (voir la note de conception §5 ter). Le verify les signale en AVERTISSEMENT si absentes.
+--      Elles sont alors posées par les scripts séparés 093b_storage.sql (storage.objects, par
+--      supabase_storage_admin) et 093b_realtime.sql (realtime.messages, par supabase_realtime_admin), chacun
+--      exécuté par le propriétaire de sa table (voir la note de conception §5 ter). Le verify les signale en AVERTISSEMENT si absentes.
 --      Gardes RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated (compte supprimé, suspendu ou en
 --      revue d'identité). La lecture n'est pas touchée.
 CREATE OR REPLACE FUNCTION public.gwa_can_manage_policies(p_table regclass)
@@ -1871,7 +1888,7 @@ BEGIN
     END IF;
     SELECT pg_get_userbyid(c.relowner) INTO v_owner FROM pg_class c WHERE c.oid = to_regclass(t);
     IF NOT public.gwa_can_manage_policies(to_regclass(t)) THEN
-      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (propriétaire %), % n''en est ni propriétaire ni membre — exécuter scripts/schema/093b_storage_policies.sql avec un rôle habilité', t, v_owner, current_user;
+      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (propriétaire %), % n''en est ni propriétaire ni membre — exécuter scripts/schema/% avec le propriétaire de la table', t, v_owner, current_user, CASE WHEN t = 'storage.objects' THEN '093b_storage.sql' ELSE '093b_realtime.sql' END;
       CONTINUE;
     END IF;
     BEGIN
@@ -1882,7 +1899,7 @@ BEGIN
       EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON %s', t);
       EXECUTE format('CREATE POLICY gwa_block_blocked_member_delete ON %s AS RESTRICTIVE FOR DELETE TO authenticated USING (NOT public.gwa_current_member_blocked())', t);
     EXCEPTION WHEN insufficient_privilege THEN
-      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (droit insuffisant : %) — exécuter scripts/schema/093b_storage_policies.sql avec un rôle habilité', t, SQLERRM;
+      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (droit insuffisant : %) — exécuter scripts/schema/% avec le propriétaire de la table', t, SQLERRM, CASE WHEN t = 'storage.objects' THEN '093b_storage.sql' ELSE '093b_realtime.sql' END;
     END;
   END LOOP;
 END

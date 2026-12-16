@@ -205,7 +205,7 @@ SELECT 'AVERTISSEMENT_storage_objects_write_guard',
               THEN 'posées (3/3)'
             ELSE 'AVERTISSEMENT : ' || (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
                     AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))::text
-                 || '/3 policies — exécuter 093b_storage_policies.sql avec un rôle habilité' END,
+                 || '/3 policies — exécuter 093b_storage.sql (propriétaire de storage.objects)' END,
        true
 UNION ALL
 SELECT 'AVERTISSEMENT_realtime_messages_write_guard',
@@ -215,7 +215,7 @@ SELECT 'AVERTISSEMENT_realtime_messages_write_guard',
               THEN 'posées (3/3)'
             ELSE 'AVERTISSEMENT : ' || (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('realtime.messages') AND NOT polpermissive
                     AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))::text
-                 || '/3 policies — exécuter 093b_storage_policies.sql avec un rôle habilité' END,
+                 || '/3 policies — exécuter 093b_realtime.sql (propriétaire de realtime.messages)' END,
        true
 UNION ALL
 SELECT 'purge_claim_cleanup',
