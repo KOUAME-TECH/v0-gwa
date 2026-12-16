@@ -1,0 +1,483 @@
+{
+  "_doc": "Vecteurs partagés 099 : évalués par lib/feature-flags/rules.ts et lib/config/registry.ts (vitest) ET par gwa_flag_enabled / gwa_param / gwa_config_validate (PGlite). Aucune donnée réelle.",
+  "flags": {
+    "legacy": {
+      "video_calls": false,
+      "rfq_aggregation": true,
+      "factoring": false,
+      "eudr_tracking": true
+    },
+    "rules": [
+      {
+        "priority": 10,
+        "country_code": "CI",
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "allowlist",
+        "allowlist": [
+          "00000000-0000-4000-8000-00000000000a"
+        ],
+        "rollout_percent": 100,
+        "enabled": true,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "active",
+        "id": 1,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 20,
+        "country_code": "CI",
+        "user_types": [
+          "seller"
+        ],
+        "admin_roles": null,
+        "audience": "all",
+        "allowlist": null,
+        "rollout_percent": 50,
+        "enabled": true,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "active",
+        "id": 2,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 30,
+        "country_code": null,
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "internal",
+        "allowlist": null,
+        "rollout_percent": 100,
+        "enabled": false,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "active",
+        "id": 3,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 40,
+        "country_code": null,
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "beta",
+        "allowlist": null,
+        "rollout_percent": 100,
+        "enabled": true,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": "2026-06-01T00:00:00Z",
+        "status": "active",
+        "id": 4,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 5,
+        "country_code": null,
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "all",
+        "allowlist": null,
+        "rollout_percent": 100,
+        "enabled": true,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "retired",
+        "id": 5,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 1,
+        "country_code": null,
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "test",
+        "allowlist": null,
+        "rollout_percent": 100,
+        "enabled": true,
+        "valid_from": "2030-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "active",
+        "id": 6,
+        "flag_key": "video_calls"
+      },
+      {
+        "priority": 10,
+        "country_code": "SN",
+        "user_types": null,
+        "admin_roles": null,
+        "audience": "all",
+        "allowlist": null,
+        "rollout_percent": 100,
+        "enabled": true,
+        "valid_from": "2026-01-01T00:00:00Z",
+        "valid_to": null,
+        "status": "active",
+        "id": 7,
+        "flag_key": "eudr_tracking"
+      }
+    ],
+    "cases": [
+      {
+        "key": "video_calls",
+        "ctx": {
+          "user_id": "00000000-0000-4000-8000-00000000000a",
+          "country": "CI"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": true,
+        "why": "allowlist CI"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "user_id": "00000000-0000-4000-8000-00000000000b",
+          "country": "CI",
+          "user_type": "seller"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": true,
+        "why": "rollout 50 %, seau 4"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "user_id": "00000000-0000-4000-8000-00000000000e",
+          "country": "CI",
+          "user_type": "seller"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "rollout 50 %, seau 56"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "country": "CI",
+          "user_type": "seller"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "rollout partiel sans user_id"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "user_id": "00000000-0000-4000-8000-00000000000b",
+          "country": "SN",
+          "admin_role": "support"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "règle internal qui éteint"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "country": "SN",
+          "is_beta": true
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "règle beta expirée"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "country": "SN",
+          "is_beta": true
+        },
+        "at": "2026-05-01T00:00:00Z",
+        "expected": true,
+        "why": "règle beta encore valide"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "règles présentes, aucune ne correspond"
+      },
+      {
+        "key": "video_calls",
+        "ctx": {
+          "is_test": true
+        },
+        "at": "2031-01-01T00:00:00Z",
+        "expected": true,
+        "why": "règle future devenue active"
+      },
+      {
+        "key": "rfq_aggregation",
+        "ctx": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": true,
+        "why": "sans règle : valeur actuelle"
+      },
+      {
+        "key": "factoring",
+        "ctx": {
+          "user_id": "00000000-0000-4000-8000-00000000000a",
+          "country": "CI"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "verrouillé : valeur actuelle (off)"
+      },
+      {
+        "key": "eudr_tracking",
+        "ctx": {
+          "country": "CI"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": false,
+        "why": "règle SN seulement"
+      },
+      {
+        "key": "eudr_tracking",
+        "ctx": {
+          "country": "SN"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": true,
+        "why": "règle SN"
+      }
+    ]
+  },
+  "params": {
+    "defaults": {
+      "test.fee": null,
+      "test.with_default": 7
+    },
+    "rows": [
+      {
+        "key": "test.fee",
+        "country_code": null,
+        "scope": {},
+        "status": "active",
+        "effective_to": "2027-01-01T00:00:00Z",
+        "value": 250,
+        "effective_from": "2000-01-01T00:00:00Z"
+      },
+      {
+        "key": "test.fee",
+        "country_code": null,
+        "scope": {},
+        "status": "active",
+        "effective_to": null,
+        "value": 300,
+        "effective_from": "2027-01-01T00:00:00Z"
+      },
+      {
+        "key": "test.fee",
+        "country_code": "CI",
+        "scope": {},
+        "status": "active",
+        "effective_to": null,
+        "value": 200,
+        "effective_from": "2026-06-01T00:00:00Z"
+      },
+      {
+        "key": "test.fee",
+        "country_code": null,
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "status": "active",
+        "effective_to": null,
+        "value": 100,
+        "effective_from": "2000-01-01T00:00:00Z"
+      },
+      {
+        "key": "test.fee",
+        "country_code": "CI",
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "status": "active",
+        "effective_to": null,
+        "value": 50,
+        "effective_from": "2026-12-01T00:00:00Z"
+      },
+      {
+        "key": "test.fee",
+        "country_code": "SN",
+        "scope": {},
+        "status": "retired",
+        "effective_to": null,
+        "value": 999,
+        "effective_from": "2000-01-01T00:00:00Z"
+      }
+    ],
+    "cases": [
+      {
+        "key": "test.fee",
+        "country": null,
+        "scope": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 250
+      },
+      {
+        "key": "test.fee",
+        "country": "CI",
+        "scope": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 200
+      },
+      {
+        "key": "test.fee",
+        "country": "SN",
+        "scope": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 250
+      },
+      {
+        "key": "test.fee",
+        "country": null,
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 100
+      },
+      {
+        "key": "test.fee",
+        "country": "CI",
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 50
+      },
+      {
+        "key": "test.fee",
+        "country": "CI",
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "at": "2026-11-01T00:00:00Z",
+        "expected": 200
+      },
+      {
+        "key": "test.fee",
+        "country": "SN",
+        "scope": {
+          "plan_code": "PRO"
+        },
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 100
+      },
+      {
+        "key": "test.fee",
+        "country": null,
+        "scope": {},
+        "at": "2027-02-01T00:00:00Z",
+        "expected": 300
+      },
+      {
+        "key": "test.fee",
+        "country": "CI",
+        "scope": {},
+        "at": "2026-01-01T00:00:00Z",
+        "expected": 250
+      },
+      {
+        "key": "test.with_default",
+        "country": "CI",
+        "scope": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": 7
+      },
+      {
+        "key": "test.unknown",
+        "country": null,
+        "scope": {},
+        "at": "2026-12-16T12:00:00Z",
+        "expected": null
+      }
+    ]
+  },
+  "validate": [
+    {
+      "schema": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100000
+      },
+      "value": 250,
+      "expected": null
+    },
+    {
+      "schema": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "value": 2.5,
+      "expected": "entier attendu"
+    },
+    {
+      "schema": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "value": "250",
+      "expected": "nombre attendu"
+    },
+    {
+      "schema": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "value": -1,
+      "expected": "valeur sous le minimum"
+    },
+    {
+      "schema": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "value": 1.5,
+      "expected": "valeur au-dessus du maximum"
+    },
+    {
+      "schema": {
+        "type": "string",
+        "enum": [
+          "legacy",
+          "commission_minus_1pt",
+          "grid"
+        ]
+      },
+      "value": "grid",
+      "expected": null
+    },
+    {
+      "schema": {
+        "type": "string",
+        "enum": [
+          "legacy",
+          "commission_minus_1pt",
+          "grid"
+        ]
+      },
+      "value": "autre",
+      "expected": "valeur hors liste"
+    },
+    {
+      "schema": {
+        "type": "boolean"
+      },
+      "value": "true",
+      "expected": "booléen attendu"
+    },
+    {
+      "schema": {},
+      "value": {
+        "libre": 1
+      },
+      "expected": null
+    }
+  ]
+}
