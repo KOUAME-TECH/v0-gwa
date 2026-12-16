@@ -8,6 +8,13 @@ import {
   fetchFeatureFlag,
   walletPathScope,
 } from "@/lib/feature-flags/core"
+import {
+  canAccessSection,
+  canPerformAdminAction,
+  isAdminRole,
+  proxyEnforcedSection,
+  requiredActionForPath,
+} from "@/lib/auth/admin-permissions"
 
 const PRIVATE_NO_STORE = "private, no-store"
 
@@ -93,7 +100,7 @@ export async function proxy(request: NextRequest) {
     // (only is_active_admin / is_super_admin, EXECUTE revoked from authenticated).
     const { data: adminRole } = await supabase
       .from("admin_roles")
-      .select("id")
+      .select("id, role")
       .eq("user_id", user.id)
       .eq("is_active", true)
       .maybeSingle()
@@ -105,6 +112,33 @@ export async function proxy(request: NextRequest) {
       const url = request.nextUrl.clone()
       url.pathname = "/"
       return NextResponse.redirect(url)
+    }
+
+    // Matrice de rôles appliquée dès le proxy pour les sections sensibles
+    // (users : finance_admin approuve les purges mais n'administre pas les comptes).
+    // + chemins réservés à une action (validation des purges : super_admin | finance_admin).
+    const enforced = proxyEnforcedSection(pathname)
+    const requiredAction = requiredActionForPath(pathname)
+    if (enforced || requiredAction) {
+      const role = (adminRole as { role?: string | null }).role
+      const allowed =
+        isAdminRole(role) &&
+        (!enforced || canAccessSection(role, enforced)) &&
+        (!requiredAction || canPerformAdminAction(role, requiredAction))
+      if (!allowed) {
+        if (pathname.startsWith("/api/")) {
+          return NextResponse.json(
+            { error: "Accès section refusé" },
+            { status: 403, headers: { "Cache-Control": PRIVATE_NO_STORE } },
+          )
+        }
+        const url = request.nextUrl.clone()
+        url.pathname = "/admin"
+        url.search = ""
+        const res = NextResponse.redirect(url)
+        res.headers.set("Cache-Control", PRIVATE_NO_STORE)
+        return res
+      }
     }
 
     return response

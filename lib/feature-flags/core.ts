@@ -23,6 +23,7 @@ export const KNOWN_FEATURE_FLAGS = [
   "factoring",
   "video_calls",
   "eudr_tracking",
+  "profile_deletion",
 ] as const
 
 export type FeatureFlagKey = (typeof KNOWN_FEATURE_FLAGS)[number]

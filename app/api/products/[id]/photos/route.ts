@@ -6,6 +6,7 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { createClient } from "@/lib/supabase/server"
+import { assertMemberCanWrite } from "@/lib/auth/member-guard"
 import { compressFile, validateImageBuffer } from "@/lib/images/compress"
 
 const MAX_FILES = 5
@@ -25,6 +26,8 @@ export async function POST(
     // Auth
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return NextResponse.json({ error: "Non authentifié" }, { status: 401 })
+    const memberBlock = await assertMemberCanWrite(user.id)
+    if (memberBlock) return memberBlock
 
     // Vérifier que le produit appartient à l'utilisateur
     const { data: product } = await supabase
