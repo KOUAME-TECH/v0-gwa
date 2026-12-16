@@ -3,9 +3,12 @@ import { NextResponse, type NextRequest } from "next/server"
 import { updateSession } from "@/lib/supabase/middleware"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import {
+  MAINTENANCE_FLAG,
+  MAINTENANCE_PAGE,
   WALLET_DISABLED_REDIRECT,
   WALLET_FLAG,
   fetchFeatureFlag,
+  maintenancePathScope,
   walletPathScope,
 } from "@/lib/feature-flags/core"
 import {
@@ -39,6 +42,24 @@ export async function proxy(request: NextRequest) {
   if (pathname.startsWith("/api/") && MUTATING_METHODS.has(method) && !isCsrfExempt(pathname)) {
     const csrf = assertSameOrigin(request)
     if (csrf) return csrf
+  }
+
+  // Coupe-circuit global (099, D5) : drapeau « maintenance_mode », éteint par défaut, fail-closed
+  // (toute erreur = site normal). Back-office, auth, webhooks, cron et santé restent accessibles.
+  const maintenanceScope = maintenancePathScope(pathname)
+  if (maintenanceScope && (await fetchFeatureFlag(MAINTENANCE_FLAG))) {
+    if (maintenanceScope === "api") {
+      return NextResponse.json(
+        { error: "Service en maintenance", code: "MAINTENANCE" },
+        { status: 503, headers: { "Cache-Control": PRIVATE_NO_STORE, "Retry-After": "300" } },
+      )
+    }
+    const url = request.nextUrl.clone()
+    url.pathname = MAINTENANCE_PAGE
+    url.search = ""
+    const res = NextResponse.redirect(url)
+    res.headers.set("Cache-Control", PRIVATE_NO_STORE)
+    return res
   }
 
   // Wallet / versements masqués tant que le drapeau `wallet` est off (GSAC-2,
