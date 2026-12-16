@@ -73,7 +73,7 @@ toutes les tables de `public` à RLS où `authenticated` a un droit d'écriture 
   `mark_messages_read`, `respond_to_price_offer` (contrôle `gwa_current_member_blocked()` ajouté au début, rollback = définition
   prod). `request_manual_payout` (065) : EXECUTE révoqué en prod, non modifiée. Les autres DEFINER écrivantes du dépôt sont
   service_role seulement. Le verify liste toute fonction DEFINER écrivante exécutable par authenticated sans ce contrôle (attendu : aucune).
-- `storage.objects` : policies RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated (compte supprimé, suspendu ou en revue).
+- `storage.objects` et `realtime.messages` : voir §5 ter (propriétaires distincts en prod).
 - Repli : messages, KYC (`verification_requests.documents` et notes), fichiers (file `profile_storage_erasure_queue`, suppression
   par l'API avec le client Storage service_role ; buckets `orders` et `documents` conservés si le profil a des écritures),
   identité auth anonymisée (voir §6).
@@ -83,6 +83,38 @@ toutes les tables de `public` à RLS où `authenticated` a un droit d'écriture 
 - Fenêtre résiduelle documentée : un litige ouvert sur une commande dont l'acheteur ou le vendeur n'est pas `opened_by` verrouille
   aussi les deux profils de la commande (trigger) ; un blocage créé par un autre chemin que gels / litiges / commandes n'est vu
   qu'à la revérification (dans la transaction de suppression).
+
+## 5 ter. QA @2102a9b (16/12)
+- **Réclamation de purge (P1-1)** : `purge_claimed_at` est effacé dès que la demande n'est plus une purge approuvée active
+  (trigger `trg_clear_purge_claim` : restauration → cancelled, annulation / rejet, expiration → pending, clôture → executed),
+  et par l'API après un échec (`gwa_release_purge_claim`). `trg_00_purge_recheck` ne contrôle qu'une demande réclamée encore
+  `approved` : une suppression auth admin ultérieure d'un compte restauré n'est plus refusée.
+- **Course d'origine** : comme la restauration efface la réclamation, le trigger seul ne peut plus distinguer la suppression de
+  la purge en course d'une suppression admin ultérieure (GoTrue `deleteUser` est un appel HTTP séparé, sans état de session).
+  L'API exécute donc la suppression par `gwa_execute_claimed_purge(request)` : verrous sur la demande puis le profil,
+  revérification (demande toujours `approved` et réclamée, profil supprimé et suspendu, aucun gel ni litige) et suppression du
+  compte auth dans la même transaction. Retour `DELETED`, `ALREADY_DELETED` ou le code de refus. Effet de bord : la suppression
+  du compte ne passe plus par l'API GoTrue ; elle reste un `DELETE` sur `auth.users` avec les mêmes cascades et triggers
+  (pseudonymisation, subscription_requests). À confirmer par QA.
+- **Propriétaires storage / realtime (P1-2, P2)** — catalogue prod, lecture seule, 16/12 : `storage.objects` appartient à
+  `supabase_storage_admin`, `realtime.messages` à `supabase_realtime_admin` ; `postgres` (super=false) est membre de anon,
+  authenticated, service_role, authenticator, pg_monitor, pg_read_all_data, pg_signal_backend, pg_create_subscription et
+  supabase_privileged_role, mais ni de `supabase_storage_admin` ni de `supabase_realtime_admin` (ni ADMIN ni SET) ; CREATE sur
+  les schémas storage et realtime = false.
+- 093 ne pose les policies RESTRICTIVE (INSERT / UPDATE / DELETE, authenticated) sur ces deux tables que si l'exécutant est
+  propriétaire, membre du rôle propriétaire (`pg_has_role … 'USAGE'`) ou superutilisateur ; sinon `RAISE NOTICE`
+  « AVERTISSEMENT : policies de garde NON posées … » et la migration continue. Le rollback suit la même règle.
+- **093b** (`scripts/schema/093b_storage_policies.sql`, rollback `093b_storage_policies.rollback.sql`) : à exécuter après 093
+  par un rôle habilité, c'est-à-dire propriétaire de la table ou membre de ce rôle. Voies : éditeur SQL du dashboard
+  (Storage > Policies pour storage) si la session y agit comme rôle habilité, ou `SET ROLE supabase_storage_admin` /
+  `SET ROLE supabase_realtime_admin` si la session peut le faire. **Non vérifié** : on ne sait pas si le dashboard permet
+  d'agir comme ces rôles ; aucune branche Supabase (pas d'abonnement). Vérification avant (lecture seule) :
+  `SELECT current_user, c.oid::regclass, pg_get_userbyid(c.relowner) AS owner, pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c WHERE c.oid IN (to_regclass('storage.objects'), to_regclass('realtime.messages'));`
+  Vérification après : les deux lignes `AVERTISSEMENT_…` du verify doivent indiquer « posées (3/3) ».
+  Rollback 093b avant le rollback de 093.
+- Tant que 093b n'est pas appliquée, un membre bloqué peut encore écrire dans storage et realtime pendant la fenêtre de
+  l'access token : le verify l'affiche en **AVERTISSEMENT** séparé (sans faire échouer le verify).
+- Le verify détecte aussi les fonctions DEFINER qui font un `TRUNCATE`.
 
 ## 6. À confirmer par Juridique et l'avocat
 - Durée de conservation des empreintes : 5 ans après la purge au maximum, paramétrable. **À valider par Juridique.**

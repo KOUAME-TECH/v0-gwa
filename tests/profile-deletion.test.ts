@@ -33,6 +33,8 @@ const state = {
   reqInserts: [] as Record<string, unknown>[],
   request: null as null | Record<string, unknown>,
   claim: "OK" as string,
+  purge: "DELETED" as string,
+  purgeError: null as null | { code?: string; message?: string },
   queue: [] as { id: string; bucket_id: string; prefix: string }[],
   storageObjects: {} as Record<string, string[]>,
   removed: [] as string[],
@@ -111,6 +113,7 @@ const adminClient = {
     if (fn === "gwa_revoke_user_sessions") return { data: 1, error: state.revokeError }
     if (fn === "gwa_restore_profile") return { data: null, error: state.restoreError }
     if (fn === "gwa_claim_purge") return { data: state.claim, error: null }
+    if (fn === "gwa_execute_claimed_purge") return { data: state.purgeError ? null : state.purge, error: state.purgeError }
     return { data: null, error: null }
   },
   storage: {
@@ -224,6 +227,8 @@ beforeEach(() => {
   state.banError = null
   state.deleteUserError = null
   state.claim = "OK"
+  state.purge = "DELETED"
+  state.purgeError = null
   state.queue = []
   state.storageObjects = {}
   state.removed = []
@@ -593,7 +598,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
       "rpc:gwa_profile_has_accounting",
       "rpc:gwa_profile_purge_fk_blockers",
       "rpc:gwa_claim_purge",
-      "auth.deleteUser",
+      "rpc:gwa_execute_claimed_purge",
       "rpc:gwa_mark_deletion_executed",
     ])
     expect(state.audits.every((a) => AUDIT_SEVERITIES.includes(a.severity as never))).toBe(true)
@@ -669,7 +674,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
   })
 
   it("échec Auth → 502 réessayable, journalisé, profil jamais supprimé avant le compte", async () => {
-    state.deleteUserError = { message: "Database error deleting user", status: 500 }
+    state.purgeError = { code: "23503", message: "update or delete violates foreign key" }
     const r = await run()
     expect(r).toMatchObject({ ok: false, status: 502, code: "AUTH_DELETE_FAILED", retryable: true })
     expect(state.calls).not.toContain("delete:profiles")
@@ -679,7 +684,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
   })
 
   it("reprise : compte déjà supprimé (user_not_found) → clôture sans erreur", async () => {
-    state.deleteUserError = { message: "User not found", status: 404 }
+    state.purge = "ALREADY_DELETED"
     const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), attempt_count: 1 }, state.userId)
     expect(r.ok).toBe(true)
     expect(state.calls).toContain("rpc:gwa_mark_deletion_executed")
@@ -700,12 +705,19 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     expect(state.calls).not.toContain("auth.deleteUser")
   })
 
-  it("QA P1.1 : changement d'état entre la réclamation et deleteUser (trigger trg_00_purge_recheck) → 409, aucune clôture", async () => {
-    state.deleteUserError = { message: "Database error deleting user: PURGE_ABORTED_STATE_CHANGED REQUEST_NOT_APPROVED", status: 500 }
+  it("QA P1.1 : changement d'état entre la réclamation et la suppression (restauration intercalée) → 409 PURGE_STATE_CHANGED, aucune clôture", async () => {
+    state.purge = "REQUEST_NOT_APPROVED"
     const r = await run()
     expect(r).toMatchObject({ ok: false, status: 409, code: "PURGE_STATE_CHANGED" })
     expect(state.calls).not.toContain("rpc:gwa_mark_deletion_executed")
     expect(state.calls).not.toContain("delete:profiles")
+  })
+
+  it("QA @2102a9b P1-1 : échec de la suppression → réclamation libérée (gwa_release_purge_claim), 502 réessayable", async () => {
+    state.purgeError = { code: "XX000", message: "boom" }
+    const r = await run()
+    expect(r).toMatchObject({ ok: false, status: 502, code: "AUTH_DELETE_FAILED", retryable: true })
+    expect(state.calls).toContain("rpc:gwa_release_purge_claim")
   })
 
   it("QA P1.3 (16/12) : repli → RPC d'anonymisation puis suppression des fichiers marqués avec le client Storage", async () => {
@@ -735,7 +747,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     state.profileStillThere = true
     const r = await run()
     expect(r.ok).toBe(true)
-    expect(state.calls.indexOf("auth.deleteUser")).toBeLessThan(state.calls.indexOf("delete:profiles"))
+    expect(state.calls.indexOf("rpc:gwa_execute_claimed_purge")).toBeLessThan(state.calls.indexOf("delete:profiles"))
   })
 })
 
@@ -756,7 +768,7 @@ describe("POST /api/admin/profile-deletion-requests", () => {
     state.request.initiated_by = INITIATOR
     const ok = await call({ action: "approve_hard_delete", requestId: "44444444-4444-4444-8444-444444444444" })
     expect(ok.status).toBe(200)
-    expect(state.calls).toContain("auth.deleteUser")
+    expect(state.calls).toContain("rpc:gwa_execute_claimed_purge")
   })
 
   it("support ne peut pas approuver ; drapeau éteint → 503", async () => {
