@@ -1,3 +1,5 @@
+import { BACKOFFICE_SUPER_ADMIN_ONLY_FLAGS } from "@/lib/feature-flags/backoffice"
+
 /**
  * Matrice d'accès back-office GWA — rôles stockés dans admin_roles.role
  */
@@ -118,6 +120,8 @@ export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = [
   "maintenance_mode",
   "four_eyes_pricing",
   "four_eyes_payouts",
+  // Lot B : MFA admin (verrouillage possible) et recalcul SCG en masse (D2).
+  ...BACKOFFICE_SUPER_ADMIN_ONLY_FLAGS,
 ]
 
 export function canToggleFeatureFlag(role: AdminRole, flag: string): boolean {
