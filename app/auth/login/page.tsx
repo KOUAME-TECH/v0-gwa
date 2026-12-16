@@ -54,6 +54,8 @@ function LoginForm() {
   const [emailOtp, setEmailOtp] = useState("")
   const [emailOtpExpiresAt, setEmailOtpExpiresAt] = useState(0)
   const [emailResendAt, setEmailResendAt] = useState(0)
+  // Adresse normalisée réellement utilisée pour le dernier envoi : la vérification porte sur elle.
+  const [emailOtpTarget, setEmailOtpTarget] = useState("")
   const [emailNotice, setEmailNotice] = useState<string | null>(null)
   const [password, setPassword] = useState("")
   const [isLoading, setIsLoading] = useState(false)
@@ -133,6 +135,7 @@ function LoginForm() {
         return
       }
       setEmailNotice(data.message || EMAIL_OTP_SENT)
+      setEmailOtpTarget(target)
       setEmailOtp("")
       setEmailOtpExpiresAt(Date.now() + EMAIL_OTP_TTL_SECONDS * 1000)
       setEmailResendAt(Date.now() + EMAIL_OTP_COOLDOWN_SECONDS * 1000)
@@ -151,7 +154,7 @@ function LoginForm() {
       setError(`Entrez les ${EMAIL_OTP_LENGTH} chiffres du code reçu par e-mail.`)
       return
     }
-    const target = normalizeEmail(email)
+    const target = emailOtpTarget || normalizeEmail(email)
     if (!target) {
       setEmailStep("otp-request")
       return
@@ -543,6 +546,9 @@ function LoginForm() {
                   onChange={(e) => setEmail(e.target.value)}
                   required
                   autoComplete="email"
+                  readOnly={isLoading}
+                  aria-readonly={isLoading}
+                  data-testid="email-otp-request-email"
                 />
               </div>
 
@@ -590,7 +596,7 @@ function LoginForm() {
                   type="button"
                   className="w-full text-center text-sm font-medium text-[#1F5C2E] disabled:opacity-40"
                   disabled={isLoading}
-                  onClick={() => void sendEmailOtp(email)}
+                  onClick={() => void sendEmailOtp(emailOtpTarget || email)}
                 >
                   Renvoyer le code
                 </button>

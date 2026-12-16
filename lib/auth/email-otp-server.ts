@@ -17,19 +17,23 @@ export function hashEmailKey(email: string): string {
   return createHash("sha256").update(`gwa:email-otp:${email}`).digest("hex").slice(0, 32)
 }
 
+/** Origine publique de production, utilisée si NEXT_PUBLIC_SITE_URL est absente ou invalide. */
+export const SITE_ORIGIN_FALLBACK = "https://mygwa.org"
+
 /**
- * Origine des liens e-mail : NEXT_PUBLIC_SITE_URL (jamais l'en-tête Origin, falsifiable).
- * Repli : origine de l'URL de la requête (développement).
+ * Origine des liens e-mail (emailRedirectTo, redirectTo) : uniquement une valeur serveur,
+ * NEXT_PUBLIC_SITE_URL (http(s)) ou la constante de production. Jamais les en-têtes Origin, Host
+ * ni l'URL de la requête (dérivée de Host).
  */
-export function siteOrigin(requestUrl: string): string {
+export function siteOrigin(): string {
   const configured = process.env.NEXT_PUBLIC_SITE_URL
   if (configured) {
     try {
-      return new URL(configured).origin
+      const u = new URL(configured)
+      if (u.protocol === "https:" || u.protocol === "http:") return u.origin
     } catch {
       /* repli */
     }
   }
-  return new URL(requestUrl).origin
+  return SITE_ORIGIN_FALLBACK
 }
-

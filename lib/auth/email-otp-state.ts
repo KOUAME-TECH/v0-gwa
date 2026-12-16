@@ -1,6 +1,6 @@
 import { Redis } from "@upstash/redis"
 import { hasUpstash } from "@/lib/security/upstash"
-import { EMAIL_OTP_TTL_SECONDS } from "@/lib/auth/email-otp"
+import { EMAIL_OTP_COOLDOWN_SECONDS, EMAIL_OTP_TTL_SECONDS } from "@/lib/auth/email-otp"
 
 /**
  * Date d'émission du dernier code e-mail, par clé hachée d'e-mail (jamais l'adresse).
@@ -23,6 +23,15 @@ function assertPersistent(r: Redis | null) {
   if (!r && (process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production")) {
     throw new Error("Persistent OTP storage is required in production")
   }
+}
+
+/**
+ * Stockage persistant disponible ? En production sans Upstash : false. Vérifié AVANT toute opération liée
+ * à l'adresse et avant tout envoi (aucun e-mail ne part si l'état ne peut pas être conservé).
+ */
+export function emailOtpStorageReady(): boolean {
+  if (redis()) return true
+  return !(process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production")
 }
 
 export async function markEmailOtpIssued(hash: string, now = Date.now()): Promise<void> {
@@ -54,4 +63,33 @@ export async function clearEmailOtpIssued(hash: string): Promise<void> {
     return
   }
   memory.delete(key(hash))
+}
+
+const cooldownKey = (hash: string) => `gwa:eotp:cooldown:${hash}`
+const memoryCooldown = new Map<string, number>()
+
+/**
+ * Réserve le délai de 60 s pour cet e-mail (SET NX EX). false = un envoi est déjà en cours ou récent.
+ * Libéré par releaseEmailOtpCooldown si l'envoi échoue, pour permettre une vraie nouvelle tentative.
+ */
+export async function reserveEmailOtpCooldown(hash: string, now = Date.now()): Promise<boolean> {
+  const r = redis()
+  assertPersistent(r)
+  if (r) {
+    const res = await r.set(cooldownKey(hash), now, { nx: true, ex: EMAIL_OTP_COOLDOWN_SECONDS })
+    return res === "OK"
+  }
+  const until = memoryCooldown.get(cooldownKey(hash))
+  if (until && until > now) return false
+  memoryCooldown.set(cooldownKey(hash), now + EMAIL_OTP_COOLDOWN_SECONDS * 1000)
+  return true
+}
+
+export async function releaseEmailOtpCooldown(hash: string): Promise<void> {
+  const r = redis()
+  if (r) {
+    await r.del(cooldownKey(hash))
+    return
+  }
+  memoryCooldown.delete(cooldownKey(hash))
 }
