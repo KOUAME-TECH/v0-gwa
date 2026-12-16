@@ -8,26 +8,30 @@ L'intégration Git de Vercel refuse de déployer ce repo : il appartient à une 
 privée et le compte Vercel est sur le plan Hobby. Ce workflow déploie avec la CLI Vercel, en
 s'authentifiant par un token Vercel, sans passer par l'intégration Git.
 
-## Protections en place (pas de reviewers requis)
+## Protections en place
 
-L'environment GitHub avec **reviewers requis** n'est pas disponible sur notre plan pour un repo
-privé d'organisation (Free, Pro ou Team : reviewers requis réservés aux repos publics).
-Les protections restantes sont :
+Le repo est **public** : les **reviewers requis** (required reviewers) des environments GitHub
+sont donc disponibles.
+**Recommandation : configurer au moins un required reviewer sur l'environment `production`.**
+Le job attendrait alors l'approbation de ce reviewer avant de lire les secrets d'environment et
+de déployer, ce qui ajoute une seconde validation par une autre personne.
+Tant que ce reviewer n'est pas configuré, les protections en place sont :
 
 1. **Lancement manuel** (`workflow_dispatch`) par une personne qui a le droit `write` sur le repo.
 2. **Liste blanche codée en dur** : `github.actor == 'MYSTERE-arch'` **et**
    `github.triggering_actor == 'MYSTERE-arch'`, au niveau du job (`if:`) et dans une étape qui
    échoue explicitement. `triggering_actor` est la personne qui a déclenché la tentative en cours,
    relance d'un run comprise : relancer un run ne permet donc pas de contourner la liste.
-   **Modifier cette liste passe par une PR revue.** Elle remplace les reviewers requis.
+   **Modifier cette liste passe par une PR revue.** Elle complète les reviewers requis, sans les remplacer.
 3. **Branche `main` seule** : `if: github.ref == 'refs/heads/main'` au niveau du job, plus le même
    contrôle en étape. La définition du workflow exécutée vient donc de `main`.
 4. **Contrôle d'ancêtre** : le SHA doit être `main` ou un ancêtre de `origin/main`
    (`git merge-base --is-ancestor`), sinon le job échoue avant tout appel à Vercel.
 5. **Case de confirmation des migrations** : `migrations_requises_appliquees` doit être cochée.
 
-Limite connue : sans reviewers requis, il n'y a pas de seconde validation par une autre personne.
-La liste blanche limite seulement qui peut lancer.
+Limite connue : tant qu'aucun required reviewer n'est configuré sur l'environment `production`,
+il n'y a pas de seconde validation par une autre personne. La liste blanche limite seulement qui
+peut lancer.
 
 ## Prérequis (avant le premier lancement)
 
@@ -43,9 +47,11 @@ La liste blanche limite seulement qui peut lancer.
    insensibles à la casse (`Production` existe déjà dans le repo).
    Si un des trois secrets est vide, l'étape « Récupérer la configuration » échoue explicitement.
 
-   Disponibilité selon la doc GitHub, pour un repo **privé** d'organisation :
+   Disponibilité selon la doc GitHub : le repo est **public**, donc les environments, les secrets
+   d'environment et les **reviewers requis** sont disponibles.
+   Si le repo redevenait **privé**, pour une organisation :
    - **Free** : environments et secrets d'environment non disponibles (réservés aux repos publics).
-     Si le repo passe de public à privé, les secrets d'environment sont ignorés.
+     Les secrets d'environment seraient alors ignorés.
    - **Team** : environments et secrets d'environment disponibles ; reviewers requis non disponibles.
    Le plan de l'organisation est à confirmer par le Coordinator. Si les secrets d'environment ne
    sont pas disponibles, c'est bloquant : ne pas basculer vers des secrets de repo sans décision.
@@ -63,14 +69,18 @@ La liste blanche limite seulement qui peut lancer.
 
 | Élément | Valeur |
 |---|---|
-| Date de création | ____ (à renseigner à la création du token) |
-| Date d'expiration | ____ (création + 30 jours au plus) |
+| Date de création | à compléter |
+| Date d'expiration | à compléter (création + 30 jours au plus) |
+| Prochaine rotation | à compléter |
+| Responsable | à compléter |
+
+Ne noter ici que des dates et un nom de responsable, jamais la valeur du token.
 
 Procédure :
 1. Créer un nouveau token Vercel limité à l'équipe `kouametech`, expiration ≤ 30 jours.
 2. Remplacer la valeur du secret `VERCEL_TOKEN` de l'environment `production`.
 3. Révoquer l'ancien token dans Vercel.
-4. Noter la nouvelle date de création et la nouvelle date d'expiration dans ce tableau (via PR).
+4. Mettre à jour ce tableau (via PR) : date de création, date d'expiration, prochaine rotation et responsable.
 5. Au prochain déploiement prévu, vérifier que le run passe l'étape `vercel pull`.
 
 ## Garde-fous
@@ -80,7 +90,7 @@ Procédure :
   - `migrations_requises_appliquees` (booléen, défaut `false`) : le job refuse si la case n'est pas cochée.
 - `permissions: contents: read` uniquement ; `persist-credentials: false` sur le checkout.
 - Un seul déploiement à la fois (`concurrency: deploy-vercel-prod`, `cancel-in-progress: false`).
-- `environment: production` pour lire les secrets d'environment (sans reviewers requis).
+- `environment: production` pour lire les secrets d'environment (reviewers requis recommandés, voir « Protections en place »).
 - Actions épinglées par SHA complet :
   - `actions/checkout` v7.0.1 → `3d3c42e5aac5ba805825da76410c181273ba90b1`
   - `actions/setup-node` v7.2.0 → `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`
