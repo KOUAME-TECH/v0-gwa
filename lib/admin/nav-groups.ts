@@ -76,7 +76,7 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
     id: "configuration",
     label: "Configuration",
     items: [
-      { label: "Paramètres", href: "/admin/settings", section: "settings", keywords: ["reglages", "settings"] },
+      { label: "Configuration", href: "/admin/settings", section: "settings", keywords: ["parametres", "reglages", "settings", "configuration"] },
       { label: "Fonctionnalités", href: "/admin/features", section: "features", keywords: ["drapeaux", "flags"] },
     ],
   },

@@ -51,7 +51,7 @@ export const ADMIN_NAV: { name: string; href: string; section: AdminSection }[] 
   { name: "Tarifs", href: "/admin/pricing", section: "pricing" },
   { name: "Yelly Ops", href: "/admin/ai", section: "ai" },
   { name: "Statistiques", href: "/admin/analytics", section: "analytics" },
-  { name: "Parametres", href: "/admin/settings", section: "settings" },
+  { name: "Configuration", href: "/admin/settings", section: "settings" },
   { name: "Fonctionnalités", href: "/admin/features", section: "features" },
 ]
 
@@ -102,6 +102,8 @@ export type AdminAction =
   | "reject_hard_delete"
   | "manage_deletion_hold"
   | "restore_profile"
+  // Quatre yeux (099 lot A, 100 D4) : approuver ou refuser une demande d'un AUTRE administrateur.
+  | "approve_change_request"
 
 /** Bascule des feature flags : super_admin et admin uniquement. */
 export function canToggleFeatureFlags(role: AdminRole): boolean {
@@ -113,6 +115,11 @@ export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = [
   "wallet",
   "internal_wallet",
   "profile_deletion",
+  // 099 / 100 : gouvernance et coupe-circuit.
+  "config_registry",
+  "maintenance_mode",
+  "four_eyes_pricing",
+  "four_eyes_payouts",
   // Lot B : MFA admin (verrouillage possible) et recalcul SCG en masse (D2).
   ...BACKOFFICE_SUPER_ADMIN_ONLY_FLAGS,
 ]
@@ -127,6 +134,16 @@ export function canToggleFeatureFlag(role: AdminRole, flag: string): boolean {
 export function visibleFeatureFlags<T extends { name: string }>(flags: T[], role: AdminRole): T[] {
   if (role === "super_admin") return flags
   return flags.filter((f) => !SUPER_ADMIN_ONLY_FLAGS.includes(f.name))
+}
+
+/**
+ * Approbateur d'une demande à quatre yeux (099/100) : super_admin ou finance_admin ;
+ * les règles de drapeaux restent réservées au super_admin. L'initiateur ne peut jamais approuver
+ * (contrôle route + contrainte SQL change_requests_four_eyes).
+ */
+export function canApproveChangeRequest(role: AdminRole | string | null | undefined, kind: string): boolean {
+  if (kind === "feature_flag_rule") return role === "super_admin"
+  return role === "super_admin" || role === "finance_admin"
 }
 
 export function canEditCommercialSettings(role: AdminRole): boolean {
@@ -163,10 +180,11 @@ const ROLE_ACTIONS: Record<AdminRole, AdminAction[]> = {
     "reject_hard_delete",
     "manage_deletion_hold",
     "restore_profile",
+    "approve_change_request",
   ],
   // finance_admin approuve ou refuse les purges ; il n'administre pas les
   // utilisateurs (pas de section users, pas d'initiation).
-  finance_admin: ["export_orders", "approve_hard_delete", "reject_hard_delete"],
+  finance_admin: ["export_orders", "approve_hard_delete", "reject_hard_delete", "approve_change_request"],
   admin: [
     "verify",
     "unverify",
