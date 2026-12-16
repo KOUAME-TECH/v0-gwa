@@ -1,3 +1,5 @@
+import { BACKOFFICE_SUPER_ADMIN_ONLY_FLAGS } from "@/lib/feature-flags/backoffice"
+
 /**
  * Matrice d'accès back-office GWA — rôles stockés dans admin_roles.role
  */
@@ -107,7 +109,13 @@ export function canToggleFeatureFlags(role: AdminRole): boolean {
 }
 
 /** Drapeaux réglementés (wallet = agrément BCEAO) : super_admin uniquement. */
-export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = ["wallet", "internal_wallet", "profile_deletion"]
+export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = [
+  "wallet",
+  "internal_wallet",
+  "profile_deletion",
+  // Lot B : MFA admin (verrouillage possible) et recalcul SCG en masse (D2).
+  ...BACKOFFICE_SUPER_ADMIN_ONLY_FLAGS,
+]
 
 export function canToggleFeatureFlag(role: AdminRole, flag: string): boolean {
   if (!canToggleFeatureFlags(role)) return false

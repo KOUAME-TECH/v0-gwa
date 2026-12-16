@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { RefreshCw, Building2, ExternalLink, Check } from "lucide-react"
 import { toast } from "sonner"
+import { PiiValue } from "@/components/admin/pii-value"
 
 interface CoopRow {
   id: string
@@ -28,6 +29,7 @@ export default function AdminCooperativesPage() {
   const [q, setQ] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [piiMasked, setPiiMasked] = useState(false)
 
   const load = async () => {
     setLoading(true)
@@ -41,6 +43,7 @@ export default function AdminCooperativesPage() {
         setRows([])
       } else {
         setRows((body.cooperatives as CoopRow[]) || [])
+        setPiiMasked(body.piiMasked === true)
       }
     } catch (err) {
       console.error("[admin/cooperatives]", err)
@@ -141,9 +144,15 @@ export default function AdminCooperativesPage() {
                   <p className="text-xs text-muted-foreground mt-1">
                     {[c.sector, c.city, c.country].filter(Boolean).join(" · ") || "—"}
                   </p>
-                  {(c.phone || c.email) && (
+                  {(c.phone || c.email) && !piiMasked && (
                     <p className="text-xs text-muted-foreground">
                       {[c.phone, c.email].filter(Boolean).join(" · ")}
+                    </p>
+                  )}
+                  {(c.phone || c.email) && piiMasked && (
+                    <p className="text-xs text-muted-foreground flex flex-wrap gap-2">
+                      {c.phone ? <PiiValue value={c.phone} masked targetType="cooperative" targetId={c.id} field="phone" /> : null}
+                      {c.email ? <PiiValue value={c.email} masked targetType="cooperative" targetId={c.id} field="email" /> : null}
                     </p>
                   )}
                 </div>
