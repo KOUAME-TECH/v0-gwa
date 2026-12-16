@@ -94,12 +94,12 @@ SELECT 'hide_deleted_restrictive_policies',
 UNION ALL
 -- 16/12 : garde d'écriture générique (une policy INSERT au moins par table couverte, hors profiles)
 SELECT 'generic_write_guard_tables',
-       (SELECT count(DISTINCT polrelid)::text FROM pg_policy WHERE polname = 'gwa_block_blocked_member_insert'),
+       (SELECT count(DISTINCT polrelid)::text FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE polname = 'gwa_block_blocked_member_insert' AND c.relnamespace = 'public'::regnamespace),
        (SELECT count(DISTINCT c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relrowsecurity AND c.relname <> 'profiles'
            AND (has_table_privilege('authenticated', c.oid, 'INSERT') OR has_table_privilege('authenticated', c.oid, 'UPDATE')
                 OR has_table_privilege('authenticated', c.oid, 'DELETE'))) > 0
-       AND (SELECT count(DISTINCT polrelid) FROM pg_policy WHERE polname = 'gwa_block_blocked_member_insert')
+       AND (SELECT count(DISTINCT polrelid) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE polname = 'gwa_block_blocked_member_insert' AND c.relnamespace = 'public'::regnamespace)
          = (SELECT count(DISTINCT c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relrowsecurity AND c.relname <> 'profiles'
                AND (has_table_privilege('authenticated', c.oid, 'INSERT') OR has_table_privilege('authenticated', c.oid, 'UPDATE')
@@ -174,6 +174,56 @@ SELECT 'fallback_functions_service_role_only',
           AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')),
        (SELECT count(*) = 4 FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
           AND p.proname IN ('gwa_anonymize_profile_fallback', 'gwa_process_approval_expirations', 'gwa_identity_review_decide', 'gwa_blocklist_purge_expired')
+          AND has_function_privilege('service_role', p.oid, 'EXECUTE')
+          AND NOT has_function_privilege('anon', p.oid, 'EXECUTE')
+          AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE'))
+UNION ALL
+SELECT 'purge_race_recheck_triggers',
+       (SELECT count(*)::text FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('trg_00_purge_recheck', 'trg_lock_profile_for_hold', 'trg_lock_profile_for_dispute')),
+       (SELECT count(*) = 3 FROM pg_trigger WHERE NOT tgisinternal AND tgname IN ('trg_00_purge_recheck', 'trg_lock_profile_for_hold', 'trg_lock_profile_for_dispute'))
+UNION ALL
+SELECT 'definer_writers_executable_by_authenticated_unguarded',
+       coalesce((SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p
+          WHERE p.pronamespace IN ('public'::regnamespace, coalesce(to_regnamespace('private'), 'public'::regnamespace))
+            AND p.prosecdef AND p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype
+            AND has_function_privilege('authenticated', p.oid, 'EXECUTE')
+            AND p.prosrc ~* '\m(insert|update|delete)\M'
+            AND p.prosrc NOT LIKE '%gwa_current_member_blocked%'), 'none'),
+       NOT EXISTS (SELECT 1 FROM pg_proc p
+          WHERE p.pronamespace IN ('public'::regnamespace, coalesce(to_regnamespace('private'), 'public'::regnamespace))
+            AND p.prosecdef AND p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype
+            AND has_function_privilege('authenticated', p.oid, 'EXECUTE')
+            AND p.prosrc ~* '\m(insert|update|delete)\M'
+            AND p.prosrc NOT LIKE '%gwa_current_member_blocked%')
+UNION ALL
+SELECT 'storage_objects_write_guard',
+       CASE WHEN to_regclass('storage.objects') IS NULL THEN 'absent'
+            ELSE (SELECT count(*)::text FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete')) END,
+       to_regclass('storage.objects') IS NULL OR (SELECT count(*) = 3 FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))
+UNION ALL
+SELECT 'storage_erasure_queue_no_member_privileges',
+       coalesce((SELECT relrowsecurity::text FROM pg_class WHERE oid = to_regclass('public.profile_storage_erasure_queue')), 'absent'),
+       CASE WHEN to_regclass('public.profile_storage_erasure_queue') IS NULL THEN false
+            ELSE (SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('public.profile_storage_erasure_queue'))
+              AND NOT has_table_privilege('anon', to_regclass('public.profile_storage_erasure_queue'), 'SELECT')
+              AND NOT has_table_privilege('authenticated', to_regclass('public.profile_storage_erasure_queue'), 'SELECT') END
+UNION ALL
+SELECT 'pseudonym_retention_setting',
+       coalesce(CASE WHEN to_regclass('public.profile_deletion_settings') IS NOT NULL THEN
+         (xpath('/row/v/text()', query_to_xml('SELECT value_int AS v FROM public.profile_deletion_settings WHERE key = ''pseudonym_retention_years''', false, true, '')))[1]::text END, 'absent'),
+       coalesce(CASE WHEN to_regclass('public.profile_deletion_settings') IS NOT NULL THEN
+         (xpath('/row/v/text()', query_to_xml('SELECT value_int AS v FROM public.profile_deletion_settings WHERE key = ''pseudonym_retention_years''', false, true, '')))[1]::text::int BETWEEN 1 AND 10 END, false)
+UNION ALL
+SELECT 'claim_and_retention_functions_service_role_only',
+       (SELECT count(*)::text FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+          AND p.proname IN ('gwa_claim_purge', 'gwa_pseudonyms_purge_expired')
+          AND has_function_privilege('service_role', p.oid, 'EXECUTE')
+          AND NOT has_function_privilege('anon', p.oid, 'EXECUTE')
+          AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')),
+       (SELECT count(*) = 2 FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+          AND p.proname IN ('gwa_claim_purge', 'gwa_pseudonyms_purge_expired')
           AND has_function_privilege('service_role', p.oid, 'EXECUTE')
           AND NOT has_function_privilege('anon', p.oid, 'EXECUTE')
           AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE'))

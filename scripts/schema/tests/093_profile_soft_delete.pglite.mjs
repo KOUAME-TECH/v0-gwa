@@ -37,7 +37,8 @@ await db.exec(`
 create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
 grant usage on schema public to anon, authenticated, service_role;
 create schema auth; grant usage on schema auth to service_role;
-create table auth.users(id uuid primary key, email text, phone text);
+create table auth.users(id uuid primary key, email text, phone text, encrypted_password varchar default 'hash', raw_user_meta_data jsonb default '{"full_name":"x"}', email_change varchar default '', phone_change text default '', banned_until timestamptz);
+create table auth.identities(id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id) on delete cascade, identity_data jsonb);
 -- auth.sessions / refresh_tokens (colonnes utiles prod ; refresh_tokens.user_id est varchar en prod)
 create table auth.sessions(id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id) on delete cascade, created_at timestamptz default now());
 create table auth.refresh_tokens(id bigserial primary key, token varchar, user_id varchar, revoked boolean default false, session_id uuid references auth.sessions(id) on delete cascade);
@@ -137,7 +138,112 @@ create table public.audit_logs(
 create table public.subscription_requests(id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id) on delete cascade, amount_fcfa integer, status text default 'pending', activated_at timestamptz, created_at timestamptz default '2025-03-01');
 create table public.conversations(id uuid primary key default gen_random_uuid(), participant_1 uuid references public.profiles(id), participant_2 uuid references public.profiles(id));
 create table public.escrow_transactions(id uuid primary key default gen_random_uuid(), order_id uuid, status text default 'released');
-create table public.messages(id uuid primary key default gen_random_uuid(), sender_id uuid references public.profiles(id));
+create table public.messages(id uuid primary key default gen_random_uuid(), sender_id uuid references public.profiles(id),
+  conversation_id uuid, content text not null default 'bonjour', is_read boolean default false, message_type text default 'text',
+  media_url text, is_edited boolean default false, status text default 'sent', read_at timestamptz);
+create table public.verification_requests(id uuid primary key default gen_random_uuid(), user_id uuid, request_type text not null default 'kyc', documents jsonb, notes text, status text default 'pending');
+-- Fonctions SECURITY DEFINER prod (078, lecture catalogue 16/12) exécutables par authenticated
+create function public.mark_messages_read(p_conversation_id uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.conversations c
+    WHERE c.id = p_conversation_id
+      AND (c.participant_1 = auth.uid() OR c.participant_2 = auth.uid())
+  ) THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+
+  UPDATE public.messages
+  SET is_read = true,
+      status = 'read',
+      read_at = now()
+  WHERE conversation_id = p_conversation_id
+    AND sender_id IS DISTINCT FROM auth.uid()
+    AND is_read IS NOT TRUE;
+END;
+$function$;
+create function public.respond_to_price_offer(p_message_id uuid, p_status text)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_msg record;
+  v_payload jsonb;
+  v_content text;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  IF p_status IS NULL OR p_status NOT IN ('accepted', 'declined') THEN
+    RAISE EXCEPTION 'invalid_status';
+  END IF;
+
+  SELECT m.id, m.sender_id, m.content, m.message_type, c.participant_1, c.participant_2
+    INTO v_msg
+  FROM public.messages m
+  JOIN public.conversations c ON c.id = m.conversation_id
+  WHERE m.id = p_message_id
+  FOR UPDATE OF m;
+
+  IF NOT FOUND
+     OR auth.uid() NOT IN (v_msg.participant_1, v_msg.participant_2)
+     OR v_msg.sender_id = auth.uid() THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  IF v_msg.message_type IS DISTINCT FROM 'offer' THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END IF;
+
+  BEGIN
+    v_payload := v_msg.content::jsonb;
+  EXCEPTION WHEN others THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END;
+  IF v_payload->>'kind' IS DISTINCT FROM 'price_offer' THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END IF;
+  IF coalesce(v_payload->>'status', 'pending') <> 'pending' THEN
+    RAISE EXCEPTION 'offer_already_answered';
+  END IF;
+
+  v_content := jsonb_set(v_payload, '{status}', to_jsonb(p_status))::text;
+
+  UPDATE public.messages
+  SET content = v_content,
+      is_edited = true
+  WHERE id = p_message_id;
+
+  RETURN v_content;
+END;
+$function$;
+revoke all on function public.mark_messages_read(uuid) from public, anon;
+revoke all on function public.respond_to_price_offer(uuid, text) from public, anon;
+grant execute on function public.mark_messages_read(uuid), public.respond_to_price_offer(uuid, text) to authenticated, service_role;
+-- Storage simulé (policies prod d'écriture « dossier = auth.uid() »)
+create schema storage; grant usage on schema storage to anon, authenticated, service_role;
+create table storage.buckets(id text primary key, public boolean default false);
+create table storage.objects(id uuid primary key default gen_random_uuid(), bucket_id text, name text, owner uuid);
+create function storage.foldername(name text) returns text[] language sql immutable as $$ select (string_to_array(name, '/'))[1:array_length(string_to_array(name, '/'), 1) - 1] $$;
+alter table storage.objects enable row level security;
+create policy avatars_insert_own_folder on storage.objects for insert to authenticated with check (bucket_id = 'avatars' and (storage.foldername(name))[1] = (auth.uid())::text);
+create policy avatars_update_own_folder on storage.objects for update to authenticated using (bucket_id = 'avatars' and (storage.foldername(name))[1] = (auth.uid())::text);
+create policy avatars_delete_own_folder on storage.objects for delete to authenticated using (bucket_id = 'avatars' and (storage.foldername(name))[1] = (auth.uid())::text);
+create policy own_objects_select on storage.objects for select to authenticated using ((storage.foldername(name))[1] = (auth.uid())::text);
+grant select, insert, update, delete on storage.objects to anon, authenticated;
+grant all on storage.objects, storage.buckets to service_role;
+insert into storage.buckets(id) values ('avatars'), ('kyc-documents'), ('products'), ('posts'), ('community'), ('cooperatives'), ('chat-media'), ('documents'), ('orders');
 create table public.order_audit_log(id uuid primary key default gen_random_uuid(), order_id uuid not null, action text not null, performed_by uuid references auth.users(id) on delete set null, ip_address text, created_at timestamptz default now());
 create table public.contact_messages(id uuid primary key default gen_random_uuid(), name text not null, email text not null, subject text not null, message text not null, status text not null default 'new', user_id uuid references public.profiles(id) on delete set null, admin_notes text, created_at timestamptz default now());
 alter table public.messages enable row level security;
@@ -190,6 +296,9 @@ async function snapshot() {
     await q(`select tgrelid::regclass::text t, tgname from pg_trigger where not tgisinternal order by 1,2`),
     await q(`select conrelid::regclass::text t, conname, pg_get_constraintdef(oid) d from pg_constraint order by 1,2`),
     await q(`select tablename, policyname, pg_get_expr(polqual, polrelid) q from pg_policies join pg_policy on polname = policyname order by 1,2`),
+    await q(`select proname, pg_get_functiondef(oid) d from pg_proc where proname in ('mark_messages_read', 'respond_to_price_offer') order by 1`),
+    await q(`select polname, polpermissive, polcmd from pg_policy where polrelid = 'storage.objects'::regclass order by 1`),
+    await q(`select column_name from information_schema.columns where table_schema = 'auth' and table_name = 'users' order by 1`),
     await q(`select to_regclass('public.contact_messages')::text c, to_regclass('public.profile_identity_reviews')::text r, to_regclass('public.profile_deletion_settings')::text s, to_regclass('public.profile_deletion_events')::text e, to_regclass('public.profile_purge_pseudonyms')::text p`),
   ].join("\n")
 }
@@ -628,6 +737,182 @@ console.log("— Avis Juridique C : suspension simple, gel par litige, durée pa
   const h2 = (await db.query(`select md5(secret) h from vault.secrets where name = 'gwa_profile_blocklist_pepper'`)).rows
   h2.length === 1 && h2[0].h === h1[0].h ? ok("réapplication : le sel existant n'est pas réécrit (empreintes toujours comparables)") : ko("sel réécrit")
   !/decrypted_secret\s*(,|FROM[^;]*$)/i.test("") && !sql093.includes("RAISE NOTICE") ? ok("la migration n'affiche jamais le sel") : ko("sel affiché")
+}
+
+console.log("— QA @f0ffae8 P1.1 : course purge / restauration / gel / litige intercalés avant deleteUser —")
+{
+  let n = 0
+  const setup = async () => {
+    const id = `eeeeeeee-0000-4000-8000-0000000001${String(++n).padStart(2, "0")}`
+    await db.exec(`insert into auth.users(id, email) values ('${id}', 'k${n}@x.test'); insert into public.profiles(id, email) values ('${id}', 'k${n}@x.test');`)
+    await as("service_role", null, `select public.gwa_soft_delete_profile('${id}', '${B}', 'fake_profile', 'gwa')`)
+    await db.exec(`insert into public.profile_deletion_requests(target_user_id, kind, reason_code, initiated_by, grace_until) values ('${id}', 'hard', 'fake_profile', '${B}', now() - interval '1 day')`)
+    const rid = (await db.query(`select id from public.profile_deletion_requests where target_user_id = '${id}' and kind = 'hard'`)).rows[0].id
+    await db.exec(`update public.profile_deletion_requests set status = 'approved', approved_by = '${C}', approved_at = now() where id = '${rid}'`)
+    return { id, rid }
+  }
+  const claim = async (rid) => (await as("service_role", null, `select public.gwa_claim_purge('${rid}') v`)).rows[0].v
+  const still = async (id) => (await db.query(`select (select count(*) from auth.users where id = '${id}')::int u, (select count(*) from public.profiles where id = '${id}')::int p`)).rows[0]
+  const tryDelete = async (id) => { try { await db.exec(`delete from auth.users where id = '${id}'`); return "deleted" } catch (e) { return e.message } }
+  // Cas exact QA : restauration intercalée (demande → cancelled) après la réclamation, puis deleteUser.
+  {
+    const { id, rid } = await setup()
+    ;(await claim(rid)) === "OK" ? ok("réclamation sous verrou : demande approved, profil supprimé, aucun gel → OK") : ko("claim initial")
+    await as("service_role", null, `select public.gwa_restore_profile('${id}')`)
+    ;(await db.query(`select status from public.profile_deletion_requests where id = '${rid}'`)).rows[0].status === "cancelled" ? ok("restauration intercalée → demande cancelled") : ko("restauration n'a pas annulé")
+    const r = await tryDelete(id)
+    const st = await still(id)
+    ;/PURGE_ABORTED_STATE_CHANGED REQUEST_NOT_APPROVED/.test(r) && st.u === 1 && st.p === 1 ? ok("QA P1.1 (cas exact) : deleteUser après restauration → annulé sous verrou (demande non approved), compte et profil intacts") : ko("course restauration : " + r + JSON.stringify(st))
+    ;(await claim(rid)) === "REQUEST_NOT_APPROVED" ? ok("QA P1.1 : nouvelle réclamation après restauration → refusée (REQUEST_NOT_APPROVED)") : ko("claim après restauration")
+    ;(await db.query(`select count(*)::int n from public.profile_deletion_events where request_id = '${rid}' and event_code = 'PURGE_ABORTED_STATE_CHANGED'`)).rows[0].n >= 1 ? ok("abandon journalisé (PURGE_ABORTED_STATE_CHANGED)") : ko("abandon non journalisé")
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await as("service_role", null, `insert into public.profile_deletion_holds(target_user_id, hold_type, placed_by) values ('${id}', 'complaint', '${B}')`)
+    const r = await tryDelete(id)
+    ;/PURGE_ABORTED_STATE_CHANGED PURGE_BLOCKED/.test(r) && (await still(id)).u === 1 ? ok("QA P1.1 : gel posé après la réclamation → deleteUser annulé (PURGE_BLOCKED), rien supprimé") : ko("course gel : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await db.exec(`insert into public.disputes(opened_by, status) values ('${id}', 'open')`)
+    const r = await tryDelete(id)
+    ;/PURGE_ABORTED_STATE_CHANGED PURGE_BLOCKED/.test(r) && (await still(id)).u === 1 ? ok("QA P1.1 : litige ouvert après la réclamation → deleteUser annulé avant tout contrôle de FK") : ko("course litige : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await db.exec(`update public.profile_deletion_requests set approved_at = now() - interval '9 days', grace_until = now() - interval '10 days' where id = '${rid}'`)
+    const r = await tryDelete(id)
+    ;/APPROVAL_EXPIRED/.test(r) ? ok("QA P1.1 : approbation expirée entre la réclamation et deleteUser → annulé") : ko("course expiration : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    ;(await claim(rid)) === "OK" && (await tryDelete(id)) === "deleted" ? ok("purge normale : réclamation OK puis deleteUser accepté") : ko("purge normale")
+    await as("service_role", null, `select public.gwa_mark_deletion_executed('${rid}')`)
+    ;(await db.query(`select status from public.profile_deletion_requests where id = '${rid}'`)).rows[0].status === "executed" ? ok("purge normale clôturée") : ko("clôture")
+  }
+  ;(await db.query(`select count(*)::int n from pg_trigger where tgname in ('trg_lock_profile_for_hold', 'trg_lock_profile_for_dispute')`)).rows[0].n === 2 ? ok("gel et litige verrouillent la ligne profiles (sérialisés avec une purge en cours)") : ko("triggers de verrou")
+}
+
+console.log("— QA @f0ffae8 P2 : reprise de la clôture après expiration puis réapprobation —")
+{
+  const Y = "eeeeeeee-0000-4000-8000-0000000002a1"
+  await db.exec(`insert into auth.users(id, email) values ('${Y}', 'y@x.test'); insert into public.profiles(id, email) values ('${Y}', 'y@x.test');`)
+  await as("service_role", null, `select public.gwa_soft_delete_profile('${Y}', '${B}', 'abuse', 'gwa')`)
+  await db.exec(`insert into public.profile_deletion_requests(target_user_id, kind, reason_code, initiated_by, grace_until) values ('${Y}', 'hard', 'abuse', '${B}', now() - interval '20 days')`)
+  const rid = (await db.query(`select id from public.profile_deletion_requests where target_user_id = '${Y}' and kind = 'hard'`)).rows[0].id
+  await db.exec(`update public.profile_deletion_requests set status = 'approved', approved_by = '${C}', approved_at = now() - interval '30 days' where id = '${rid}'`)
+  ;(await as("service_role", null, `select public.gwa_claim_purge('${rid}') v`)).rows[0].v === "APPROVAL_EXPIRED" ? ok("approbation expirée → réclamation refusée") : ko("claim expirée")
+  await as("service_role", null, `select public.gwa_process_approval_expirations()`)
+  ;(await db.query(`select status from public.profile_deletion_requests where id = '${rid}'`)).rows[0].status === "pending" ? ok("expiration → demande rouverte (pending)") : ko("réouverture")
+  await db.exec(`update public.profile_deletion_requests set status = 'approved', approved_by = '${C}', approved_at = now() where id = '${rid}'`)
+  const c2 = (await as("service_role", null, `select public.gwa_claim_purge('${rid}') v`)).rows[0].v
+  let del = "deleted"; try { await db.exec(`delete from auth.users where id = '${Y}'`) } catch (e) { del = e.message }
+  let close = "ok"; try { await as("service_role", null, `select public.gwa_mark_deletion_executed('${rid}')`) } catch (e) { close = e.message }
+  const fin = (await db.query(`select status, target_user_id from public.profile_deletion_requests where id = '${rid}'`)).rows[0]
+  c2 === "OK" && del === "deleted" && close === "ok" && fin.status === "executed" && fin.target_user_id === null ? ok("QA P2 : réapprobation → réclamation OK, deleteUser, clôture executed (reprise correcte)") : ko("reprise : " + JSON.stringify({ c2, del, close, fin }))
+  ;(await db.query(`select count(*)::int n from public.profile_deletion_markers where user_id = '${Y}'`)).rows[0].n === 0 ? ok("purge → marqueur de grâce supprimé (cascade auth.users)") : ko("marqueur après purge")
+}
+
+console.log("— QA @f0ffae8 P1.2 : fonctions SECURITY DEFINER et storage.objects —")
+{
+  const X1 = "eeeeeeee-0000-4000-8000-0000000003a1", X2 = "eeeeeeee-0000-4000-8000-0000000003a2"
+  const CV = "eeeeeeee-0000-4000-8000-0000000003c1", M1 = "eeeeeeee-0000-4000-8000-0000000003d1", M2 = "eeeeeeee-0000-4000-8000-0000000003d2"
+  await db.exec(`insert into auth.users(id, email) values ('${X1}', 'x1@x.test'), ('${X2}', 'x2@x.test');
+    insert into public.profiles(id, email) values ('${X1}', 'x1@x.test'), ('${X2}', 'x2@x.test');
+    insert into public.conversations(id, participant_1, participant_2) values ('${CV}', '${X1}', '${X2}');
+    insert into public.messages(id, conversation_id, sender_id, message_type, content) values
+      ('${M1}', '${CV}', '${X1}', 'offer', '{"kind":"price_offer","status":"pending"}'),
+      ('${M2}', '${CV}', '${X2}', 'offer', '{"kind":"price_offer","status":"pending"}');
+    update public.profiles set is_suspended = true where id = '${X2}';`)
+  try { await as("authenticated", X2, `select public.mark_messages_read('${CV}')`); ko("membre bloqué : mark_messages_read accepté") } catch (e) { /forbidden/.test(e.message) ? ok("QA P1.2 (cas exact) : membre bloqué → mark_messages_read refusé") : ko(e.message) }
+  ;(await db.query(`select is_read from public.messages where id = '${M1}'`)).rows[0].is_read === false ? ok("message toujours non lu") : ko("message passé à lu")
+  try { await as("authenticated", X2, `select public.respond_to_price_offer('${M1}', 'accepted')`); ko("membre bloqué : offre acceptée") } catch (e) { /forbidden/.test(e.message) ? ok("QA P1.2 (cas exact) : membre bloqué → respond_to_price_offer refusé") : ko(e.message) }
+  ;(await db.query(`select content::jsonb->>'status' s from public.messages where id = '${M1}'`)).rows[0].s === "pending" ? ok("offre toujours pending") : ko("offre modifiée")
+  await as("authenticated", X1, `select public.mark_messages_read('${CV}')`)
+  ;(await db.query(`select is_read from public.messages where id = '${M2}'`)).rows[0].is_read === true ? ok("membre actif : mark_messages_read inchangé") : ko("membre actif bloqué (lu)")
+  ;(await as("authenticated", X1, `select public.respond_to_price_offer('${M2}', 'declined') v`)).rows[0].v.includes("declined") ? ok("membre actif : respond_to_price_offer inchangé") : ko("membre actif bloqué (offre)")
+  const unguarded = (await db.query(sqlVerify)).rows.find((x) => x.check === "definer_writers_executable_by_authenticated_unguarded")
+  unguarded && unguarded.value === "none" && unguarded.ok ? ok("aucune autre fonction DEFINER écrivante exécutable par authenticated sans contrôle (catalogue)") : ko("definer non gardées : " + JSON.stringify(unguarded))
+  // storage.objects
+  await db.exec(`insert into storage.objects(bucket_id, name, owner) values ('avatars', '${X2}/a.png', '${X2}')`)
+  try { await as("authenticated", X2, `insert into storage.objects(bucket_id, name, owner) values ('avatars', '${X2}/b.png', '${X2}')`); ko("storage : INSERT par membre bloqué") } catch (e) { /row-level security/.test(e.message) ? ok("QA P1.2 : storage.objects INSERT refusé (compte suspendu)") : ko(e.message) }
+  await as("authenticated", X2, `update storage.objects set name = '${X2}/c.png' where name = '${X2}/a.png'`)
+  await as("authenticated", X2, `delete from storage.objects where name like '${X2}/%'`)
+  ;(await db.query(`select name from storage.objects where owner = '${X2}'`)).rows.map((r) => r.name).join() === `${X2}/a.png` ? ok("QA P1.2 : storage.objects UPDATE et DELETE sans effet (compte suspendu)") : ko("storage modifié par membre bloqué")
+  await as("authenticated", X1, `insert into storage.objects(bucket_id, name, owner) values ('avatars', '${X1}/a.png', '${X1}')`)
+  ;(await db.query(`select count(*)::int n from storage.objects where owner = '${X1}'`)).rows[0].n === 1 ? ok("membre actif : upload storage inchangé") : ko("upload actif")
+  await db.exec(`insert into public.profile_identity_reviews(user_id, identifier_kind, trigger_op) values ('${X1}', 'email', 'INSERT')`)
+  try { await as("authenticated", X1, `insert into storage.objects(bucket_id, name, owner) values ('avatars', '${X1}/r.png', '${X1}')`); ko("storage : compte en revue a écrit") } catch (e) { /row-level security/.test(e.message) ? ok("QA P1.2 : compte en revue d'identité → storage INSERT refusé") : ko(e.message) }
+  try { await as("authenticated", X1, `select public.mark_messages_read('${CV}')`); ko("compte en revue : mark_messages_read") } catch (e) { /forbidden/.test(e.message) ? ok("QA P1.2 : compte en revue d'identité → mark_messages_read refusé") : ko(e.message) }
+}
+
+console.log("— QA @f0ffae8 P1.3 : repli — messages, KYC, fichiers, compte auth —")
+{
+  const Z = "eeeeeeee-0000-4000-8000-0000000004a1"
+  await db.exec(`insert into auth.users(id, email, phone) values ('${Z}', 'z@x.test', '+2250700009999');
+    insert into auth.identities(user_id, identity_data) values ('${Z}', '{"email":"z@x.test"}');
+    insert into auth.sessions(user_id) values ('${Z}');
+    insert into public.profiles(id, email, full_name) values ('${Z}', 'z@x.test', 'Zed');
+    insert into public.messages(sender_id, content, media_url) values ('${Z}', 'mon numéro est le 0700009999', 'chat-media/${Z}/x.jpg');
+    insert into public.verification_requests(user_id, documents, notes) values ('${Z}', '{"cni":"kyc-documents/${Z}/cni.jpg"}', 'note');`)
+  await as("service_role", null, `select public.gwa_soft_delete_profile('${Z}', '${B}', 'fake_profile', 'gwa')`)
+  await db.exec(`insert into public.profile_deletion_requests(target_user_id, kind, reason_code, initiated_by, grace_until) values ('${Z}', 'hard', 'fake_profile', '${B}', now() - interval '1 day')`)
+  const rid = (await db.query(`select id from public.profile_deletion_requests where target_user_id = '${Z}' and kind = 'hard'`)).rows[0].id
+  try { await db.exec(`delete from auth.users where id = '${Z}'`); ko("Z purgé malgré FK") } catch { ok("Z : deleteUser impossible (messages.sender_id NO ACTION)") }
+  await as("service_role", null, `select public.gwa_anonymize_profile_fallback('${Z}', '${rid}')`)
+  const m = (await db.query(`select content, media_url, sender_id from public.messages where sender_id = '${Z}'`)).rows[0]
+  m.content === "[message supprimé]" && m.media_url === null && m.sender_id === Z ? ok("QA P1.3 (cas exact) : contenu et média des messages effacés, auteur gardé sous son identifiant pseudonyme") : ko("messages : " + JSON.stringify(m))
+  const v = (await db.query(`select documents, notes from public.verification_requests where user_id = '${Z}'`)).rows[0]
+  v.documents === null && v.notes === null ? ok("QA P1.3 : KYC — verification_requests.documents et notes effacés") : ko("kyc : " + JSON.stringify(v))
+  const qd = (await db.query(`select string_agg(bucket_id, ',' order by bucket_id) b, bool_and(prefix = '${Z}/') p, bool_and(status = 'pending') s from public.profile_storage_erasure_queue where user_id = '${Z}'`)).rows[0]
+  qd.b === "avatars,chat-media,community,cooperatives,documents,kyc-documents,orders,posts,products" && qd.p && qd.s ? ok("QA P1.3 : fichiers KYC et du profil marqués pour suppression Storage (9 buckets, préfixe = id)") : ko("file storage : " + JSON.stringify(qd))
+  const u = (await db.query(`select email, phone, encrypted_password, raw_user_meta_data::text md, banned_until > now() + interval '99 years' ban from auth.users where id = '${Z}'`)).rows[0]
+  u.email.endsWith("@deleted.invalid") && !u.email.includes("z@x") && u.phone === null && u.encrypted_password === "" && u.md === "{}" && u.ban ? ok("QA P1.3 (cas exact) : compte auth anonymisé (e-mail non réversible, téléphone effacé, mot de passe invalidé, métadonnées vidées, ban permanent)") : ko("auth : " + JSON.stringify(u))
+  const pseudo = (await db.query(`select pseudo_id from public.profile_purge_pseudonyms where user_id = '${Z}'`)).rows[0].pseudo_id
+  u.email === `${pseudo}@deleted.invalid` ? ok("e-mail auth dérivé du pseudo_id aléatoire (aucun lien calculable avec l'ancien)") : ko("email pseudo")
+  ;(await db.query(`select (select count(*) from auth.identities where user_id = '${Z}')::int i, (select count(*) from auth.sessions where user_id = '${Z}')::int s`)).rows[0].i === 0 ? ok("identités OAuth supprimées, sessions révoquées") : ko("identités/sessions")
+  try { await as("service_role", null, `select public.gwa_restore_profile('${Z}')`); ko("restauration après repli acceptée") } catch (e) { /PROFILE_ANONYMIZED_IRREVERSIBLE/.test(e.message) ? ok("repli irréversible : réactivation refusée") : ko(e.message) }
+  const ev = (await db.query(`select string_agg(event_code, ',' order by event_code) e from public.profile_deletion_events where request_id = '${rid}'`)).rows[0].e
+  ;/AUTH_IDENTITY_ANONYMIZED/.test(ev) && /ANONYMIZED_FALLBACK/.test(ev) ? ok("repli journalisé (" + ev + ")") : ko("journal repli " + ev)
+  const qf = (await db.query(`select string_agg(bucket_id, ',' order by bucket_id) b from public.profile_storage_erasure_queue where user_id = '${F}'`)).rows[0].b
+  qf && !qf.split(",").includes("orders") && !qf.split(",").includes("documents") && qf.split(",").includes("kyc-documents") ? ok("profil avec écritures : buckets de pièces (orders, documents) conservés, KYC et autres fichiers marqués") : ko("file F : " + qf)
+  await denied("authenticated", Z, `select * from public.profile_storage_erasure_queue`, "SELECT file Storage")
+  await denied("service_role", null, `delete from public.profile_storage_erasure_queue`, "DELETE file Storage")
+  // P2 : durée de la correspondance pseudonyme
+  ;(await db.query(`select retention_until = (current_date + interval '5 years')::date v from public.profile_purge_pseudonyms where user_id = '${Z}'`)).rows[0].v ? ok("QA P2 : correspondance conservée 5 ans par défaut (aligné sur le journal d'audit)") : ko("rétention correspondance")
+  await db.exec(`update public.profile_deletion_settings set value_int = 3 where key = 'pseudonym_retention_years'`)
+  ;(await one(`select public.gwa_pseudonym_retention_years() v`)) === 3 ? ok("QA P2 : durée de la correspondance paramétrable (3 ans)") : ko("paramètre correspondance")
+  try { await db.exec(`update public.profile_deletion_settings set value_int = 11 where key = 'pseudonym_retention_years'`); ko("11 ans accepté") } catch { ok("durée de correspondance > 10 ans refusée") }
+  await db.exec(`update public.profile_deletion_settings set value_int = 5 where key = 'pseudonym_retention_years';
+    update public.profile_purge_pseudonyms set retention_until = current_date - 1 where user_id = '${Z}';
+    insert into public.profile_deletion_holds(target_user_id, hold_type, placed_by) values ('${Z}', 'requisition', '${B}');`)
+  await as("service_role", null, `select public.gwa_pseudonyms_purge_expired()`)
+  ;(await db.query(`select count(*)::int n from public.profile_purge_pseudonyms where user_id = '${Z}'`)).rows[0].n === 1 ? ok("correspondance échue mais gel actif → conservée") : ko("gel ignoré")
+  await db.exec(`update public.profile_deletion_holds set released_at = now(), released_by = '${B}' where target_user_id = '${Z}'`)
+  ;(await one(`select public.gwa_pseudonyms_purge_expired() v`)) >= 1 && (await db.query(`select count(*)::int n from public.profile_purge_pseudonyms where user_id = '${Z}'`)).rows[0].n === 0 ? ok("correspondance échue → détruite") : ko("correspondance non détruite")
+}
+
+console.log("— QA @f0ffae8 P2 : marqueur de grâce (tous motifs, user_request compris) —")
+{
+  const W2 = "eeeeeeee-0000-4000-8000-0000000005a1"
+  await db.exec(`insert into auth.users(id, email) values ('${W2}', 'w2@x.test'); insert into public.profiles(id, email) values ('${W2}', 'w2@x.test');`)
+  await as("service_role", null, `select public.gwa_soft_delete_profile('${W2}', '${W2}', 'user_request', 'user')`)
+  ;(await db.query(`select count(*)::int n from public.profile_identity_blocklist where subject_user_id = '${W2}'`)).rows[0].n === 0 ? ok("user_request : toujours aucune empreinte de réinscription") : ko("empreinte user_request")
+  const mk = (await db.query(`select * from public.profile_deletion_markers where user_id = '${W2}'`)).rows[0]
+  mk && mk.reason_code === "user_request" && Object.keys(mk).sort().join() === "created_at,deleted_at,reason_code,user_id" ? ok("marqueur de grâce posé par id de profil, sans donnée personnelle") : ko("marqueur : " + JSON.stringify(mk))
+  // Cas exact QA : ligne supprimée par une autre voie puis recréée pendant la grâce.
+  await db.exec(`delete from public.profiles where id = '${W2}'`)
+  await as("authenticated", W2, `insert into public.profiles(id, email) values ('${W2}', 'w2@x.test')`)
+  const r = (await db.query(`select deleted_at is not null d, is_suspended s, deletion_reason from public.profiles where id = '${W2}'`)).rows[0]
+  r.d && r.s === true && r.deletion_reason === "user_request" ? ok("QA P2 (cas exact) : recréation pendant la grâce (user_request) → deleted_at et blocage reposés depuis le marqueur") : ko("recréation user_request active : " + JSON.stringify(r))
+  try { await as("authenticated", W2, `insert into public.messages(sender_id) values ('${W2}')`); ko("recréé : écriture acceptée") } catch (e) { /row-level security/.test(e.message) ? ok("profil recréé : écritures bloquées") : ko(e.message) }
+  ;(await as("anon", null, `select count(*)::int n from public.profiles where id = '${W2}'`)).rows[0].n === 0 ? ok("profil recréé : invisible pour anon") : ko("recréé visible")
+  await as("service_role", null, `select public.gwa_restore_profile('${W2}')`)
+  ;(await db.query(`select count(*)::int n from public.profile_deletion_markers where user_id = '${W2}'`)).rows[0].n === 0 ? ok("restauration → marqueur supprimé") : ko("marqueur après restauration")
+  await denied("authenticated", W2, `select * from public.profile_deletion_markers`, "SELECT marqueurs")
 }
 
 console.log("— Réapplication (idempotence) —")

@@ -456,6 +456,11 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 BEGIN
+  -- QA P1.3 (16/12) : après le repli irréversible, plus de réactivation possible.
+  -- (Table créée plus bas dans 093 ; plpgsql résout à l'exécution.)
+  IF EXISTS (SELECT 1 FROM public.profile_purge_pseudonyms m WHERE m.user_id = p_target AND m.anonymized_at IS NOT NULL) THEN
+    RAISE EXCEPTION 'PROFILE_ANONYMIZED_IRREVERSIBLE';
+  END IF;
   UPDATE public.profiles
   SET deleted_at = NULL,
       deleted_by = NULL,
@@ -470,6 +475,7 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'PROFILE_NOT_FOUND';
   END IF;
+  DELETE FROM public.profile_deletion_markers WHERE user_id = p_target;
   -- Réactivation (erreur ou contestation aboutie) : les empreintes de ce profil sont SUPPRIMÉES
   -- (avis Juridique C), sauf gel par un litige en cours.
   DELETE FROM public.profile_identity_blocklist b
@@ -496,10 +502,14 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_settings (
   note text NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT profile_deletion_settings_blocklist_years
-    CHECK (key <> 'blocklist_retention_years' OR value_int BETWEEN 0 AND 5)
+    CHECK (key <> 'blocklist_retention_years' OR value_int BETWEEN 0 AND 5),
+  -- QA P2 (16/12) : correspondance user_id → pseudo_id, défaut aligné sur le journal d'audit (5 ans).
+  CONSTRAINT profile_deletion_settings_pseudonym_years
+    CHECK (key <> 'pseudonym_retention_years' OR value_int BETWEEN 1 AND 10)
 );
 INSERT INTO public.profile_deletion_settings (key, value_int, note)
-VALUES ('blocklist_retention_years', 5, 'Années de conservation des empreintes après la purge (max 5). À VALIDER PAR JURIDIQUE.')
+VALUES ('blocklist_retention_years', 5, 'Années de conservation des empreintes après la purge (max 5). À VALIDER PAR JURIDIQUE.'),
+       ('pseudonym_retention_years', 5, 'Années de conservation de la correspondance user_id → pseudo_id (défaut = journal d''audit, 5 ans). À VALIDER PAR JURIDIQUE.')
 ON CONFLICT (key) DO NOTHING;
 ALTER TABLE public.profile_deletion_settings ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.profile_deletion_settings FROM PUBLIC, anon, authenticated, service_role;
@@ -799,6 +809,21 @@ REVOKE ALL ON FUNCTION public.gwa_blocklist_record_profile(uuid, text, text) FRO
 
 -- Suppression logique → empreintes (origine GWA seulement : une demande du titulaire lui-même
 -- n'interdit pas sa réinscription, avis Juridique « après purge… réinscription »).
+-- QA P2 (16/12) : marqueur de suppression logique par id de profil, pour TOUS les motifs (user_request
+-- compris), pendant la grâce. Aucune donnée personnelle (id technique, date, code motif), distinct des
+-- empreintes anti-réinscription (aucune empreinte pour une demande du titulaire). Supprimé à la
+-- restauration (gwa_restore_profile) et à la purge (cascade depuis auth.users). Sert au trigger de
+-- recréation (trg_3) pour reposer deleted_at et le blocage si la ligne profiles est recréée.
+CREATE TABLE IF NOT EXISTS public.profile_deletion_markers (
+  user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  deleted_at timestamptz NOT NULL,
+  reason_code text CHECK (reason_code IS NULL OR reason_code IN ('fake_profile', 'duplicate_account', 'fraud_suspected', 'abuse', 'user_request', 'legal_request', 'other')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.profile_deletion_markers ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.profile_deletion_markers FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON TABLE public.profile_deletion_markers TO service_role;
+
 CREATE OR REPLACE FUNCTION public.gwa_blocklist_on_soft_delete()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -806,6 +831,11 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 BEGIN
+  IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL THEN
+    INSERT INTO public.profile_deletion_markers (user_id, deleted_at, reason_code)
+    VALUES (NEW.id, NEW.deleted_at, NEW.deletion_reason)
+    ON CONFLICT (user_id) DO NOTHING;
+  END IF;
   IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL AND COALESCE(NEW.deletion_reason, '') <> 'user_request' THEN
     PERFORM public.gwa_blocklist_record_profile(NEW.id, COALESCE(NEW.deletion_reason, 'other'), 'deletion');
   END IF;
@@ -913,6 +943,7 @@ DECLARE
   v_fp text;
   v_match record;
   v_same record;
+  v_marker record;
 BEGIN
   IF TG_OP = 'UPDATE'
      AND NEW.email IS NOT DISTINCT FROM OLD.email
@@ -922,6 +953,18 @@ BEGIN
   END IF;
 
   IF TG_OP = 'INSERT' THEN
+    -- Marqueur de grâce (tous motifs) : la ligne recréée reste supprimée et bloquée.
+    SELECT m.deleted_at, m.reason_code INTO v_marker FROM public.profile_deletion_markers m WHERE m.user_id = NEW.id;
+    IF FOUND THEN
+      NEW.deleted_at := COALESCE(NEW.deleted_at, v_marker.deleted_at);
+      NEW.deletion_reason := COALESCE(NEW.deletion_reason, v_marker.reason_code);
+      NEW.is_suspended := true;
+      NEW.suspended_at := COALESCE(NEW.suspended_at, now());
+      NEW.suspended_reason := COALESCE(NEW.suspended_reason, v_marker.reason_code);
+      IF v_marker.reason_code = 'fake_profile' THEN
+        NEW.moderation_flag := COALESCE(NEW.moderation_flag, 'fake_profile');
+      END IF;
+    END IF;
     SELECT b.scope, b.reason_code INTO v_same
     FROM public.profile_identity_blocklist b
     WHERE b.subject_user_id = NEW.id AND b.released_at IS NULL
@@ -1088,7 +1131,7 @@ CREATE TABLE IF NOT EXISTS public.profile_deletion_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   request_id uuid NOT NULL,
   pseudo_id uuid,
-  event_code text NOT NULL CHECK (event_code IN ('APPROVAL_EXPIRED', 'APPROVAL_REOPENED', 'REAPPROVED', 'ALERT_RESPONSIBLE', 'ESCALATED_SUPER_ADMIN', 'ANONYMIZED_FALLBACK', 'LIMITED_PROCESSING')),
+  event_code text NOT NULL CHECK (event_code IN ('APPROVAL_EXPIRED', 'APPROVAL_REOPENED', 'REAPPROVED', 'ALERT_RESPONSIBLE', 'ESCALATED_SUPER_ADMIN', 'ANONYMIZED_FALLBACK', 'LIMITED_PROCESSING', 'PURGE_CLAIMED', 'PURGE_ABORTED_STATE_CHANGED', 'AUTH_IDENTITY_ANONYMIZED')),
   actor uuid,
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -1218,11 +1261,48 @@ ALTER TABLE public.order_audit_log DROP CONSTRAINT IF EXISTS order_audit_log_per
 CREATE TABLE IF NOT EXISTS public.profile_purge_pseudonyms (
   user_id uuid PRIMARY KEY,
   pseudo_id uuid NOT NULL UNIQUE,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  -- QA P2 (16/12) : durée paramétrable (profile_deletion_settings.pseudonym_retention_years).
+  retention_until date,
+  -- Repli irréversible appliqué (QA P1.3 16/12) : la réactivation est alors refusée.
+  anonymized_at timestamptz
 );
 ALTER TABLE public.profile_purge_pseudonyms ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.profile_purge_pseudonyms FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT ON TABLE public.profile_purge_pseudonyms TO service_role;
+
+CREATE OR REPLACE FUNCTION public.gwa_pseudonym_retention_years()
+RETURNS integer
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT LEAST(10, GREATEST(1, COALESCE(
+    (SELECT value_int FROM public.profile_deletion_settings WHERE key = 'pseudonym_retention_years'), 5)));
+$$;
+REVOKE ALL ON FUNCTION public.gwa_pseudonym_retention_years() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_pseudonym_retention_years() TO service_role;
+
+-- Destruction des correspondances échues (sauf gel actif) : les lignes d'audit gardent un pseudo_id
+-- qui ne renvoie plus à personne. Planifiée par l'exploitation (service_role). Retourne le nombre.
+CREATE OR REPLACE FUNCTION public.gwa_pseudonyms_purge_expired()
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE v_count integer;
+BEGIN
+  DELETE FROM public.profile_purge_pseudonyms m
+  WHERE m.retention_until IS NOT NULL AND m.retention_until < current_date
+    AND NOT EXISTS (SELECT 1 FROM public.profile_deletion_holds h WHERE h.target_user_id = m.user_id AND h.released_at IS NULL);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_pseudonyms_purge_expired() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_pseudonyms_purge_expired() TO service_role;
 
 CREATE OR REPLACE FUNCTION public.gwa_purge_pseudo_for(p_user uuid)
 RETURNS uuid
@@ -1237,7 +1317,8 @@ BEGIN
   SELECT pseudo_id INTO v_pseudo FROM public.profile_deletion_requests
   WHERE target_user_id = p_user ORDER BY initiated_at DESC LIMIT 1;
   IF v_pseudo IS NULL THEN v_pseudo := gen_random_uuid(); END IF;
-  INSERT INTO public.profile_purge_pseudonyms (user_id, pseudo_id) VALUES (p_user, v_pseudo)
+  INSERT INTO public.profile_purge_pseudonyms (user_id, pseudo_id, retention_until)
+  VALUES (p_user, v_pseudo, (now() + make_interval(years => public.gwa_pseudonym_retention_years()))::date)
   ON CONFLICT (user_id) DO NOTHING;
   RETURN v_pseudo;
 END;
@@ -1327,6 +1408,25 @@ CREATE TRIGGER trg_0_subscription_requests_before_purge
   BEFORE DELETE ON auth.users
   FOR EACH ROW EXECUTE FUNCTION public.gwa_subscription_requests_before_purge();
 
+-- File de suppression des objets Storage (QA P1.3 16/12) : SQL ne fait que marquer ; l'API supprime
+-- avec le client Storage service_role puis marque « done ». Aucune donnée personnelle (préfixe = uuid).
+CREATE TABLE IF NOT EXISTS public.profile_storage_erasure_queue (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  bucket_id text NOT NULL,
+  prefix text NOT NULL,
+  request_id uuid,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'failed')),
+  last_error text CHECK (last_error IS NULL OR last_error ~ '^[A-Z_]{3,60}$'),
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  done_at timestamptz,
+  UNIQUE (user_id, bucket_id, prefix)
+);
+ALTER TABLE public.profile_storage_erasure_queue ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.profile_storage_erasure_queue FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON TABLE public.profile_storage_erasure_queue TO service_role;
+GRANT UPDATE (status, last_error, done_at) ON TABLE public.profile_storage_erasure_queue TO service_role;
+
 -- Repli quand la purge échoue (FK NO ACTION : LINKED_DATA_PRESENT) ou profil avec écritures
 -- (limitation de traitement) — avis Juridique 2 et 3 : anonymisation irréversible des champs
 -- identifiants, compte auth conservé mais banni (les FK empêchent sa suppression). Le profil reste
@@ -1361,7 +1461,39 @@ BEGIN
   UPDATE public.audit_logs SET ip_address = public.gwa_truncate_ip(ip_address)
   WHERE target_id = p_target AND target_type = 'profile' AND ip_address IS NOT NULL;
   UPDATE public.order_audit_log SET performed_by = v_pseudo, ip_address = public.gwa_truncate_ip(ip_address) WHERE performed_by = p_target;
+  -- QA P1.3 (16/12) : messages effacés (contenu et média), auteur gardé sous son identifiant
+  -- technique (profil anonymisé : pseudonyme). Avis Juridique 2 : les messages ne sont pas des pièces.
+  UPDATE public.messages SET content = '[message supprimé]', media_url = NULL, is_edited = true
+  WHERE sender_id = p_target;
+  -- KYC : références aux documents et notes effacées ; les objets Storage sont marqués pour
+  -- suppression (file ci-dessous) et supprimés par l'API avec le client Storage service_role.
+  UPDATE public.verification_requests SET documents = NULL, notes = NULL WHERE user_id = p_target;
+  INSERT INTO public.profile_storage_erasure_queue (user_id, bucket_id, prefix, request_id)
+  SELECT p_target, b.bucket_id, p_target::text || '/', p_request
+  FROM unnest(ARRAY['kyc-documents', 'avatars', 'products', 'posts', 'community', 'cooperatives', 'chat-media', 'documents', 'orders']) AS b(bucket_id)
+  -- Avec écritures (limitation de traitement) : les buckets pouvant contenir des pièces (orders,
+  -- documents) sont conservés.
+  WHERE NOT (v_accounting AND b.bucket_id IN ('orders', 'documents'))
+  ON CONFLICT (user_id, bucket_id, prefix) DO UPDATE SET status = 'pending', done_at = NULL, last_error = NULL;
+  -- Compte d'authentification : deleteUser est impossible (FK bloquantes) → identité auth
+  -- anonymisée de façon non réversible (e-mail dérivé du pseudo_id aléatoire, téléphone effacé,
+  -- mot de passe invalidé, métadonnées vidées, identités OAuth supprimées), ban ≈ 100 ans,
+  -- sessions révoquées. Choix documenté dans la note de conception (§6).
+  DELETE FROM auth.identities WHERE user_id = p_target;
+  UPDATE auth.users SET
+    email = v_pseudo::text || '@deleted.invalid',
+    phone = NULL,
+    encrypted_password = '',
+    raw_user_meta_data = '{}'::jsonb,
+    email_change = '',
+    phone_change = '',
+    banned_until = now() + interval '100 years'
+  WHERE id = p_target;
+  PERFORM public.gwa_revoke_user_sessions(p_target);
+  UPDATE public.profile_purge_pseudonyms SET anonymized_at = COALESCE(anonymized_at, now()) WHERE user_id = p_target;
   IF p_request IS NOT NULL THEN
+    INSERT INTO public.profile_deletion_events (request_id, pseudo_id, event_code)
+    VALUES (p_request, v_pseudo, 'AUTH_IDENTITY_ANONYMIZED');
     INSERT INTO public.profile_deletion_events (request_id, pseudo_id, event_code)
     VALUES (p_request, v_pseudo, CASE WHEN v_accounting THEN 'LIMITED_PROCESSING' ELSE 'ANONYMIZED_FALLBACK' END);
   END IF;
@@ -1369,6 +1501,275 @@ END;
 $$;
 REVOKE ALL ON FUNCTION public.gwa_anonymize_profile_fallback(uuid, uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.gwa_anonymize_profile_fallback(uuid, uuid) TO service_role;
+
+-- 12. QA NO-GO @f0ffae8 (16/12).
+-- 12a. P1.1 — Course entre la purge et une restauration / un gel / un litige intercalés avant
+--      deleteUser. L'API « réclame » la purge (gwa_claim_purge : verrous FOR UPDATE sur la demande et
+--      le profil, revérification complète) juste avant deleteUser ; puis, DANS la transaction de
+--      suppression du compte auth, le trigger trg_00_purge_recheck reverrouille et revérifie statut,
+--      approbation, deleted_at, suspension, gels et litiges. Si l'état a changé, la suppression est
+--      annulée (exception, rien n'est supprimé). Les insertions de gel et de litige verrouillent la
+--      ligne profiles concernée : elles attendent une purge en cours, ou la font échouer.
+ALTER TABLE public.profile_deletion_requests ADD COLUMN IF NOT EXISTS purge_claimed_at timestamptz;
+
+CREATE OR REPLACE FUNCTION public.gwa_purge_recheck(p_target uuid, p_request uuid)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  r record;
+  v_deleted timestamptz;
+  v_suspended boolean;
+BEGIN
+  SELECT * INTO r FROM public.profile_deletion_requests WHERE id = p_request FOR UPDATE;
+  IF NOT FOUND OR r.kind <> 'hard' OR r.target_user_id IS DISTINCT FROM p_target THEN
+    RETURN 'REQUEST_MISMATCH';
+  END IF;
+  IF r.status <> 'approved' THEN
+    RETURN 'REQUEST_NOT_APPROVED';
+  END IF;
+  IF COALESCE(r.approval_valid_until, r.approved_at + make_interval(days => public.gwa_deletion_approval_valid_days())) < now() THEN
+    RETURN 'APPROVAL_EXPIRED';
+  END IF;
+  IF r.grace_until IS NULL OR r.grace_until > now() THEN
+    RETURN 'GRACE_PERIOD_ACTIVE';
+  END IF;
+  SELECT deleted_at, is_suspended INTO v_deleted, v_suspended FROM public.profiles WHERE id = p_target FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN 'PROFILE_MISSING';
+  END IF;
+  IF v_deleted IS NULL OR v_suspended IS NOT TRUE THEN
+    RETURN 'PROFILE_RESTORED';
+  END IF;
+  IF cardinality(public.gwa_profile_deletion_blockers(p_target)) > 0 THEN
+    RETURN 'PURGE_BLOCKED';
+  END IF;
+  RETURN 'OK';
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_purge_recheck(uuid, uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.gwa_claim_purge(p_request uuid)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_target uuid;
+  v_pseudo uuid;
+  v_code text;
+BEGIN
+  SELECT target_user_id, pseudo_id INTO v_target, v_pseudo FROM public.profile_deletion_requests WHERE id = p_request;
+  IF NOT FOUND THEN
+    RETURN 'REQUEST_MISMATCH';
+  END IF;
+  v_code := public.gwa_purge_recheck(v_target, p_request);
+  IF v_code IN ('OK', 'PROFILE_MISSING') THEN
+    UPDATE public.profile_deletion_requests SET purge_claimed_at = now() WHERE id = p_request;
+    INSERT INTO public.profile_deletion_events (request_id, pseudo_id, event_code) VALUES (p_request, v_pseudo, 'PURGE_CLAIMED');
+  ELSE
+    INSERT INTO public.profile_deletion_events (request_id, pseudo_id, event_code) VALUES (p_request, v_pseudo, 'PURGE_ABORTED_STATE_CHANGED');
+  END IF;
+  RETURN v_code;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_claim_purge(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_claim_purge(uuid) TO service_role;
+
+-- Dans la transaction de deleteUser : seule la dernière purge réclamée pour ce compte compte.
+-- Sans purge réclamée, le trigger ne fait rien (autres suppressions de compte inchangées).
+CREATE OR REPLACE FUNCTION public.gwa_purge_recheck_before_auth_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_req uuid;
+  v_code text;
+BEGIN
+  SELECT id INTO v_req FROM public.profile_deletion_requests
+  WHERE target_user_id = OLD.id AND kind = 'hard' AND purge_claimed_at IS NOT NULL
+  ORDER BY purge_claimed_at DESC LIMIT 1;
+  IF v_req IS NULL THEN
+    RETURN OLD;
+  END IF;
+  v_code := public.gwa_purge_recheck(OLD.id, v_req);
+  IF v_code NOT IN ('OK', 'PROFILE_MISSING') THEN
+    RAISE EXCEPTION 'PURGE_ABORTED_STATE_CHANGED %', v_code;
+  END IF;
+  RETURN OLD;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_purge_recheck_before_auth_delete() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS trg_00_purge_recheck ON auth.users;
+CREATE TRIGGER trg_00_purge_recheck
+  BEFORE DELETE ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.gwa_purge_recheck_before_auth_delete();
+
+-- Gel ou litige : verrou de la ligne profiles concernée (sérialise avec une purge en cours).
+CREATE OR REPLACE FUNCTION public.gwa_lock_profile_for_hold()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'profile_deletion_holds' THEN
+    PERFORM 1 FROM public.profiles WHERE id = NEW.target_user_id FOR UPDATE;
+  ELSE
+    PERFORM 1 FROM public.profiles p
+    WHERE p.id = NEW.opened_by
+       OR p.id IN (SELECT o.buyer_id FROM public.orders o WHERE o.id = NEW.order_id
+                   UNION ALL SELECT o.seller_id FROM public.orders o WHERE o.id = NEW.order_id)
+    FOR UPDATE OF p;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_lock_profile_for_hold() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS trg_lock_profile_for_hold ON public.profile_deletion_holds;
+CREATE TRIGGER trg_lock_profile_for_hold
+  BEFORE INSERT OR UPDATE OF released_at ON public.profile_deletion_holds
+  FOR EACH ROW EXECUTE FUNCTION public.gwa_lock_profile_for_hold();
+DROP TRIGGER IF EXISTS trg_lock_profile_for_dispute ON public.disputes;
+CREATE TRIGGER trg_lock_profile_for_dispute
+  BEFORE INSERT OR UPDATE OF status ON public.disputes
+  FOR EACH ROW EXECUTE FUNCTION public.gwa_lock_profile_for_hold();
+
+-- 12b. P1.2 — Fonctions SECURITY DEFINER exécutables par authenticated qui écrivent : elles
+--      contournent la RLS (donc la garde RESTRICTIVE). Recensement (catalogue prod du 16/12, lecture
+--      seule, et migrations du dépôt) : mark_messages_read et respond_to_price_offer (078) ;
+--      request_manual_payout (065, EXECUTE révoqué en prod) ; les autres fonctions DEFINER écrivantes
+--      du dépôt sont réservées à service_role. Contrôle explicite ajouté au début des deux fonctions,
+--      corps prod inchangé sinon. Rollback : définitions prod restaurées à l'identique.
+--      Le verify contrôle qu'aucune autre fonction DEFINER écrivante n'est exécutable par authenticated.
+DO $definer$
+BEGIN
+  IF to_regprocedure('public.mark_messages_read(uuid)') IS NOT NULL THEN
+    EXECUTE $fn$
+CREATE OR REPLACE FUNCTION public.mark_messages_read(p_conversation_id uuid)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  -- 093 (QA 16/12) : appelant supprimé, suspendu ou en revue d'identité → refus.
+  IF public.gwa_current_member_blocked() THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.conversations c
+    WHERE c.id = p_conversation_id
+      AND (c.participant_1 = auth.uid() OR c.participant_2 = auth.uid())
+  ) THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+
+  UPDATE public.messages
+  SET is_read = true,
+      status = 'read',
+      read_at = now()
+  WHERE conversation_id = p_conversation_id
+    AND sender_id IS DISTINCT FROM auth.uid()
+    AND is_read IS NOT TRUE;
+END;
+$function$
+$fn$;
+  END IF;
+  IF to_regprocedure('public.respond_to_price_offer(uuid,text)') IS NOT NULL THEN
+    EXECUTE $fn$
+CREATE OR REPLACE FUNCTION public.respond_to_price_offer(p_message_id uuid, p_status text)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_msg record;
+  v_payload jsonb;
+  v_content text;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  -- 093 (QA 16/12) : appelant supprimé, suspendu ou en revue d'identité → refus.
+  IF public.gwa_current_member_blocked() THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  IF p_status IS NULL OR p_status NOT IN ('accepted', 'declined') THEN
+    RAISE EXCEPTION 'invalid_status';
+  END IF;
+
+  SELECT m.id, m.sender_id, m.content, m.message_type, c.participant_1, c.participant_2
+    INTO v_msg
+  FROM public.messages m
+  JOIN public.conversations c ON c.id = m.conversation_id
+  WHERE m.id = p_message_id
+  FOR UPDATE OF m;
+
+  IF NOT FOUND
+     OR auth.uid() NOT IN (v_msg.participant_1, v_msg.participant_2)
+     OR v_msg.sender_id = auth.uid() THEN
+    RAISE EXCEPTION 'forbidden';
+  END IF;
+  IF v_msg.message_type IS DISTINCT FROM 'offer' THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END IF;
+
+  BEGIN
+    v_payload := v_msg.content::jsonb;
+  EXCEPTION WHEN others THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END;
+  IF v_payload->>'kind' IS DISTINCT FROM 'price_offer' THEN
+    RAISE EXCEPTION 'not_an_offer';
+  END IF;
+  IF coalesce(v_payload->>'status', 'pending') <> 'pending' THEN
+    RAISE EXCEPTION 'offer_already_answered';
+  END IF;
+
+  v_content := jsonb_set(v_payload, '{status}', to_jsonb(p_status))::text;
+
+  UPDATE public.messages
+  SET content = v_content,
+      is_edited = true
+  WHERE id = p_message_id;
+
+  RETURN v_content;
+END;
+$function$
+$fn$;
+  END IF;
+END
+$definer$;
+
+-- 12c. P1.2 — storage.objects : garde RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated
+--      (compte supprimé, suspendu ou en revue d'identité). La lecture n'est pas touchée.
+DO $storage$
+BEGIN
+  IF to_regclass('storage.objects') IS NOT NULL THEN
+    DROP POLICY IF EXISTS gwa_block_blocked_member_insert ON storage.objects;
+    CREATE POLICY gwa_block_blocked_member_insert ON storage.objects AS RESTRICTIVE FOR INSERT TO authenticated
+      WITH CHECK (NOT public.gwa_current_member_blocked());
+    DROP POLICY IF EXISTS gwa_block_blocked_member_update ON storage.objects;
+    CREATE POLICY gwa_block_blocked_member_update ON storage.objects AS RESTRICTIVE FOR UPDATE TO authenticated
+      USING (NOT public.gwa_current_member_blocked()) WITH CHECK (NOT public.gwa_current_member_blocked());
+    DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON storage.objects;
+    CREATE POLICY gwa_block_blocked_member_delete ON storage.objects AS RESTRICTIVE FOR DELETE TO authenticated
+      USING (NOT public.gwa_current_member_blocked());
+  END IF;
+END
+$storage$;
 
 -- 6. Drapeau, créé ÉTEINT. Jamais réactivé par une réapplication.
 INSERT INTO public.feature_flags (name, is_active_public, is_active_beta, description)
