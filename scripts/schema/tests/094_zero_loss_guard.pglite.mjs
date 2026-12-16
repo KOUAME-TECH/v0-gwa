@@ -20,8 +20,13 @@ const PROD = readFileSync(W + "tests/fixtures/094_prod_functions_2026-12-16.sql"
 
 await db.exec(`
 create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
-create schema auth;
+grant usage on schema public to anon, authenticated, service_role;
+create schema auth; grant usage on schema auth to anon, authenticated, service_role;
 create function auth.role() returns text language sql stable as $$ select nullif(current_setting('request.jwt.claim.role', true), '') $$;
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+-- platform_settings : droits et policies relevés en prod par la QA (admin et super_admin peuvent UPDATE).
+create table public.admin_roles(id uuid primary key default gen_random_uuid(), user_id uuid unique not null, role text not null, is_active boolean default true);
+grant select on public.admin_roles to authenticated, service_role;
 create table public.platform_settings(id uuid primary key default gen_random_uuid(), key text unique not null, value jsonb not null, description text, updated_by uuid, updated_at timestamptz default now());
 create table public.pricing_settings(id integer primary key, aggregator_rate numeric, aggregator_fixed integer, margin_alert_fcfa integer, updated_at timestamptz default now());
 create table public.pricing_plans(id uuid primary key, name text not null, code text, target text not null, monthly_fee integer default 0,
@@ -46,6 +51,69 @@ insert into public.pricing_plans(id,name,code,target,commission_rate,franchise_t
  ('00000000-0000-0000-0000-000000000004','Coopérative','COOP_START','cooperative',0.07,500000,35000,5),
  ('00000000-0000-0000-0000-000000000005','Union','COOP_PRO','cooperative',0.06,1000000,60000,99),
  ('00000000-0000-0000-0000-000000000006','Fédération','COOP_ENTERPRISE','cooperative',0.05,0,0,99);
+grant all on public.platform_settings to anon, authenticated, service_role;
+alter table public.platform_settings enable row level security;
+create policy settings_select_all on public.platform_settings for select using (true);
+create policy settings_update_admin on public.platform_settings for update using ((select auth.uid()) in (select user_id from public.admin_roles where role = any (array['super_admin','admin']) and is_active = true));
+insert into public.admin_roles(user_id, role) values ('30000000-0000-0000-0000-000000000001','super_admin'), ('30000000-0000-0000-0000-000000000002','admin'), ('30000000-0000-0000-0000-000000000003','finance_admin');
+-- pricing_param_audit et son trigger 089 sur platform_settings (ne trace pas zero_loss_guard : liste de clés fermée).
+CREATE TABLE IF NOT EXISTS public.pricing_param_audit (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  table_name TEXT NOT NULL,
+  row_key TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('INSERT', 'UPDATE', 'DELETE')),
+  old_value JSONB,
+  new_value JSONB,
+  actor_id UUID,                                             -- gwa.actor_id, sinon sub du JWT ; NULL = SQL direct
+  db_role TEXT NOT NULL,                                     -- current_user (postgres, service_role…)
+  changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pricing_param_audit_changed_at_idx ON public.pricing_param_audit (changed_at DESC);
+
+
+CREATE OR REPLACE FUNCTION public.gwa_pricing_param_audit()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_old JSONB := CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN to_jsonb(OLD) END;
+  v_new JSONB := CASE WHEN TG_OP IN ('INSERT', 'UPDATE') THEN to_jsonb(NEW) END;
+  v_row JSONB := COALESCE(v_new, v_old);
+  v_key TEXT;
+  v_actor TEXT;
+BEGIN
+  IF TG_TABLE_NAME = 'platform_settings' AND (v_row->>'key') NOT IN ('franchise_surplus_mode', 'franchise_surplus_rate', 'buyer_service_fee_fixed', 'pricing_default_country') THEN
+    RETURN NULL;
+  END IF;
+  IF TG_OP = 'UPDATE' AND (v_old - 'updated_at') = (v_new - 'updated_at') THEN
+    RETURN NULL;
+  END IF;
+  v_key := CASE TG_TABLE_NAME
+    WHEN 'pricing_grid_tiers' THEN COALESCE((SELECT g.country_code || ':v' || g.version FROM public.pricing_grid_versions g WHERE g.id = (v_row->>'grid_version_id')::uuid), v_row->>'grid_version_id') || ':' || (v_row->>'plan_code')
+    WHEN 'pricing_grid_versions' THEN (v_row->>'country_code') || ':v' || (v_row->>'version')
+    WHEN 'pricing_country_settings' THEN v_row->>'country_code'
+    WHEN 'platform_settings' THEN v_row->>'key'
+    WHEN 'pricing_plans' THEN COALESCE(v_row->>'code', v_row->>'id')
+    ELSE v_row->>'id' END;
+  v_actor := COALESCE(NULLIF(current_setting('gwa.actor_id', TRUE), ''), NULLIF(current_setting('request.jwt.claim.sub', TRUE), ''));
+  IF v_actor IS NULL THEN
+    BEGIN
+      v_actor := NULLIF(current_setting('request.jwt.claims', TRUE), '')::jsonb->>'sub';
+    EXCEPTION WHEN others THEN
+      v_actor := NULL;
+    END;
+  END IF;
+  IF v_actor !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    v_actor := NULL;
+  END IF;
+  INSERT INTO public.pricing_param_audit (table_name, row_key, action, old_value, new_value, actor_id, db_role)
+  VALUES (TG_TABLE_NAME, v_key, TG_OP, v_old, v_new, v_actor::uuid, current_user::text);
+  RETURN NULL;
+END;
+$$;
+create trigger platform_settings_pricing_audit AFTER INSERT OR UPDATE OR DELETE ON public.platform_settings FOR EACH ROW EXECUTE FUNCTION public.gwa_pricing_param_audit();
 insert into public.profiles values ('10000000-0000-0000-0000-000000000001','producteur',null,'ci'),
  ('10000000-0000-0000-0000-000000000003','producteur','00000000-0000-0000-0000-000000000003','ci');
 `)
@@ -68,6 +136,7 @@ async function tryInsert(seller, price, tag) {
 const catalog = async () => (await db.query(`select
   (select coalesce(json_agg(json_build_object('n', proname, 'md5', md5(pg_get_functiondef(oid)), 'acl', proacl::text) order by proname), '[]') from pg_proc where pronamespace = 'public'::regnamespace) procs,
   (select coalesce(json_agg(json_build_object('n', tgname, 'def', pg_get_triggerdef(oid)) order by tgname), '[]') from pg_trigger where tgrelid = 'public.orders'::regclass and not tgisinternal) trg,
+  (select coalesce(json_agg(json_build_object('n', tgname, 'def', pg_get_triggerdef(oid)) order by tgname), '[]') from pg_trigger where tgrelid = 'public.platform_settings'::regclass and not tgisinternal) strg,
   (select json_agg(json_build_object('k', key, 'v', value, 'd', description) order by key) from public.platform_settings) settings`)).rows[0]
 const orderRows = async () => (await db.query(`select ${COLS}, payout_ref from public.orders order by payout_ref, subtotal`)).rows
 const margin = (r, payout) => r.seller_commission + Number(r.buyer_service_fee) - Math.round((Number(r.product_price) + Number(r.buyer_service_fee)) * 0.03 + 100) - payout
@@ -81,7 +150,7 @@ const rowsBefore = await orderRows()
 // 1. Application, drapeau éteint
 await db.exec(UP)
 const v = (await db.query(VERIFY)).rows
-eq("verify lecture seule : 6 vérifications, toutes à true", [v.length, v.filter((r) => r.ok !== true).map((r) => r.check)], [6, []])
+eq("verify lecture seule : 13 vérifications, toutes à true", [v.length, v.filter((r) => r.ok !== true).map((r) => r.check)], [13, []])
 eq("094 ne modifie aucune commande existante", await orderRows(), rowsBefore)
 eq("clé seedée éteinte", (await db.query(`select value from public.platform_settings where key='zero_loss_guard'`)).rows[0].value, { enabled: false, min_basket_fcfa: 0 })
 let same = true
@@ -134,6 +203,104 @@ eq("UPDATE d'une commande existante à perte : commission inchangée", (await db
 await db.query(`update public.orders set seller_commission = 1 where id = $1`, [lossy.id])
 eq("UPDATE qui baisse la commission : non corrigé (trigger INSERT seulement)", (await db.query(`select seller_commission from public.orders where id=$1`, [lossy.id])).rows[0].seller_commission, 1)
 await db.query(`update public.orders set seller_commission = $2, status = 'pending', product_price = 10000000 where id = $1`, [lossy.id, lossy.seller_commission])
+
+
+// 4b. Durcissement 1 : écriture de zero_loss_guard réservée au super_admin, chaque changement tracé
+const SUPER = "30000000-0000-0000-0000-000000000001"
+const ADMIN = "30000000-0000-0000-0000-000000000002"
+const FIN = "30000000-0000-0000-0000-000000000003"
+const MEMBER = "20000000-0000-0000-0000-000000000009"
+async function asRole(role, sub, sql) {
+  const claims = JSON.stringify(sub ? { role, sub } : { role }).replace(/'/g, "''")
+  await db.exec(`reset role; select set_config('request.jwt.claims', '${claims}', false); select set_config('request.jwt.claim.sub', '${sub || ""}', false); select set_config('request.jwt.claim.role', '${role}', false); set role ${role};`)
+  try { const r = await db.query(sql); return { n: r.affectedRows ?? r.rows.length } } catch (e) { return { error: e.message } }
+  finally { await db.exec(`reset role; select set_config('request.jwt.claims', '', false); select set_config('request.jwt.claim.sub', '', false); select set_config('request.jwt.claim.role', 'service_role', false);`) }
+}
+const flag = async () => (await db.query(`select value from public.platform_settings where key='zero_loss_guard'`)).rows[0]?.value
+const audit = async () => (await db.query(`select action, actor_id, db_role, old_value -> 'value' o, new_value -> 'value' n, changed_at is not null t from public.pricing_param_audit where row_key = 'zero_loss_guard' order by id`)).rows
+const ON = `'{"enabled": true, "min_basket_fcfa": 0}'::jsonb`
+await db.exec(`update public.platform_settings set value = '{"enabled": false, "min_basket_fcfa": 0}' where key='zero_loss_guard'`)
+const auditStart = (await audit()).length
+eq("seed de la clé tracé (INSERT, SQL direct)", (await audit())[0]?.action, "INSERT")
+
+// admin : la policy RLS le laisse écrire platform_settings, le trigger le refuse
+let r1 = await asRole("authenticated", ADMIN, `update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+eq("admin : allumer zero_loss_guard refusé (zero_loss_guard_super_admin_only)", /zero_loss_guard_super_admin_only/.test(r1.error || ""), true)
+eq("admin refusé : drapeau toujours éteint", (await flag()).enabled, false)
+r1 = await asRole("authenticated", ADMIN, `update public.platform_settings set value = ${ON} where key='zero_loss_guard' returning key`)
+eq("admin : refus aussi avec RETURNING", /zero_loss_guard_super_admin_only/.test(r1.error || ""), true)
+r1 = await asRole("authenticated", ADMIN, `update public.platform_settings set key = 'zero_loss_guard_old' where key='zero_loss_guard'`)
+eq("admin : renommer la clé refusé", /zero_loss_guard_super_admin_only/.test(r1.error || ""), true)
+r1 = await asRole("authenticated", ADMIN, `delete from public.platform_settings where key='zero_loss_guard'`)
+r1 = await asRole("authenticated", ADMIN, `insert into public.platform_settings(key, value) values ('zero_loss_guard', ${ON}) on conflict (key) do update set value = excluded.value`)
+eq("admin : upsert refusé", /zero_loss_guard_super_admin_only|row-level security/.test(r1.error || ""), true)
+r1 = await asRole("authenticated", ADMIN, `select set_config('gwa.actor_id', '${SUPER}', false)`)
+r1 = await asRole("authenticated", ADMIN, `do $$ begin perform set_config('gwa.actor_id', '${SUPER}', false); update public.platform_settings set value = ${ON} where key='zero_loss_guard'; end $$`)
+eq("admin : gwa.actor_id usurpé (super_admin) ne contourne pas la garde", /zero_loss_guard_super_admin_only/.test(r1.error || ""), true)
+for (const [who, sub] of [["finance_admin", FIN], ["membre", MEMBER]]) {
+  r1 = await asRole("authenticated", sub, `update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+  eq(`${who} : drapeau toujours éteint`, (await flag()).enabled, false)
+}
+r1 = await asRole("anon", null, `update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+eq("anon : drapeau toujours éteint", (await flag()).enabled, false)
+// table temporaire homonyme : la garde lit public.admin_roles et le JWT, pas une table temporaire
+r1 = await asRole("authenticated", ADMIN, `do $$ begin create temp table admin_roles(user_id uuid, role text, is_active boolean); insert into pg_temp.admin_roles values ('${ADMIN}', 'super_admin', true); update public.platform_settings set value = ${ON} where key='zero_loss_guard'; end $$`)
+eq("admin : table temporaire admin_roles sans effet (search_path pg_temp en dernier)", /zero_loss_guard_super_admin_only/.test(r1.error || ""), true)
+await db.exec(`reset role; drop table if exists pg_temp.admin_roles;`)
+eq("après tentatives refusées : drapeau éteint", (await flag()).enabled, false)
+eq("tentatives refusées : aucune ligne d'audit ajoutée", (await audit()).length, auditStart)
+
+// admin peut toujours modifier une AUTRE clé ? (non vérifié par RLS ici) — la garde ne concerne que zero_loss_guard
+r1 = await asRole("authenticated", ADMIN, `update public.platform_settings set description = 'x' where key='buyer_service_fee_fixed'`)
+eq("admin : autre clé platform_settings non bloquée par la garde 094", r1.error ?? "ok", "ok")
+await db.exec(`update public.platform_settings set description = null where key='buyer_service_fee_fixed'`)
+
+// super_admin : accepté et tracé
+const beforeSuper = (await audit()).length
+r1 = await asRole("authenticated", SUPER, `update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+eq("super_admin : allumer zero_loss_guard accepté", r1.error ?? r1.n, 1)
+eq("super_admin : drapeau allumé", (await flag()).enabled, true)
+let a = await audit()
+eq("super_admin : changement tracé (UPDATE, qui, ancienne et nouvelle valeur)", [a.length - beforeSuper, a.at(-1).action, a.at(-1).actor_id, a.at(-1).db_role, a.at(-1).o, a.at(-1).n, a.at(-1).t],
+  [1, "UPDATE", SUPER, "authenticated", { enabled: false, min_basket_fcfa: 0 }, { enabled: true, min_basket_fcfa: 0 }, true])
+r1 = await asRole("authenticated", SUPER, `update public.platform_settings set value = '{"enabled": false, "min_basket_fcfa": 0}' where key='zero_loss_guard'`)
+a = await audit()
+eq("super_admin : extinction acceptée et tracée", [r1.error ?? r1.n, (await flag()).enabled, a.at(-1).actor_id, a.at(-1).n], [1, false, SUPER, { enabled: false, min_basket_fcfa: 0 }])
+await db.query(`select set_config('gwa.actor_id', $1, false)`, [SUPER])
+await db.exec(`update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+a = await audit()
+eq("SQL direct avec gwa.actor_id : tracé avec cet acteur", [a.at(-1).actor_id, a.at(-1).db_role], [SUPER, "postgres"])
+await db.exec(`select set_config('gwa.actor_id', '', false); update public.platform_settings set value = '{"enabled": false, "min_basket_fcfa": 0}' where key='zero_loss_guard'`)
+
+// super_admin désactivé : refusé
+await db.exec(`update public.admin_roles set is_active = false where user_id = '${SUPER}'`)
+r1 = await asRole("authenticated", SUPER, `update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+eq("super_admin désactivé : aucun changement (écarté par la policy RLS, qui exige is_active)", [r1.error ?? r1.n, (await flag()).enabled], [0, false])
+await db.exec(`update public.admin_roles set is_active = true where user_id = '${SUPER}'`)
+
+// 4c. Durcissement 3 : payout_fee_cost absent, NULL ou non numérique
+const fee = (await db.query(`select value from public.platform_settings where key='payout_fee_cost'`)).rows[0].value
+for (const [label, setup] of [
+  ["absent", `delete from public.platform_settings where key='payout_fee_cost'`],
+  ["JSON null", `update public.platform_settings set value = 'null'::jsonb where key='payout_fee_cost'`],
+  ["non numérique", `update public.platform_settings set value = '"abc"'::jsonb where key='payout_fee_cost'`],
+]) {
+  await db.exec(`update public.platform_settings set value = '{"enabled": false, "min_basket_fcfa": 0}' where key='zero_loss_guard'`)
+  await db.exec(setup)
+  let same = true
+  for (const sx of [S1, S3]) for (const px of PRICES) if (JSON.stringify(await insert(sx, px, "feeoff")) !== JSON.stringify(baseline[`${sx}:${px}`])) same = false
+  eq(`payout_fee_cost ${label}, drapeau éteint : nouvelles commandes identiques à la tarification actuelle`, same, true)
+  await db.exec(`update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+  const t1 = await tryInsert(S1, 10000000, "feeon")
+  eq(`payout_fee_cost ${label}, drapeau allumé : INSERT refusé (zero_loss_payout_fee_missing)`, /zero_loss_payout_fee_missing/.test(t1.error || ""), true)
+  const t2 = await tryInsert(S1, 30000, "feeon")
+  eq(`payout_fee_cost ${label}, drapeau allumé : refus même si la commande n'était pas à perte`, /zero_loss_payout_fee_missing/.test(t2.error || ""), true)
+  await db.exec(`delete from public.platform_settings where key='payout_fee_cost'`)
+  await db.query(`insert into public.platform_settings(key, value) values ('payout_fee_cost', $1::jsonb)`, [JSON.stringify(fee)])
+}
+await db.exec(`update public.platform_settings set value = ${ON} where key='zero_loss_guard'`)
+eq("payout_fee_cost rétabli, drapeau allumé : garde normale (Graine 10 M → 300 158)", (await insert(S1, 10000000, "feeback")).seller_commission, 300158)
+await db.exec(`delete from public.orders where payout_ref in ('feeoff', 'feeon', 'feeback')`)
 
 // 5. Rollback exact
 const rowsBeforeRollback = await orderRows()
