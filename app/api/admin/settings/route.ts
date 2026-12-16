@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server"
+import { adminJson } from "@/lib/auth/admin-response"
 
 /**
  * /api/admin/settings — RETIRÉ (lot A #104, décision D5).
@@ -14,9 +14,9 @@ const GONE = {
 }
 
 export async function GET() {
-  return NextResponse.json(GONE, { status: 410, headers: { "Cache-Control": "no-store" } })
+  return adminJson(GONE, 410)
 }
 
 export async function PATCH() {
-  return NextResponse.json(GONE, { status: 410, headers: { "Cache-Control": "no-store" } })
+  return adminJson(GONE, 410)
 }
