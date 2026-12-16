@@ -3,9 +3,12 @@ import { NextResponse, type NextRequest } from "next/server"
 import { updateSession } from "@/lib/supabase/middleware"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import {
+  MAINTENANCE_FLAG,
+  MAINTENANCE_PAGE,
   WALLET_DISABLED_REDIRECT,
   WALLET_FLAG,
   fetchFeatureFlag,
+  maintenancePathScope,
   walletPathScope,
 } from "@/lib/feature-flags/core"
 import {
@@ -41,6 +44,24 @@ export async function proxy(request: NextRequest) {
     if (csrf) return csrf
   }
 
+  // Coupe-circuit global (099, D5) : drapeau « maintenance_mode », éteint par défaut, fail-closed
+  // (toute erreur = site normal). Back-office, auth, webhooks, cron et santé restent accessibles.
+  const maintenanceScope = maintenancePathScope(pathname)
+  if (maintenanceScope && (await fetchFeatureFlag(MAINTENANCE_FLAG))) {
+    if (maintenanceScope === "api") {
+      return NextResponse.json(
+        { error: "Service en maintenance", code: "MAINTENANCE" },
+        { status: 503, headers: { "Cache-Control": PRIVATE_NO_STORE, "Retry-After": "300" } },
+      )
+    }
+    const url = request.nextUrl.clone()
+    url.pathname = MAINTENANCE_PAGE
+    url.search = ""
+    const res = NextResponse.redirect(url)
+    res.headers.set("Cache-Control", PRIVATE_NO_STORE)
+    return res
+  }
+
   // Wallet / versements masqués tant que le drapeau `wallet` est off (GSAC-2,
   // directive CEO 25/11 : invisible jusqu'à l'agrément BCEAO). Fail-closed.
   const walletScope = walletPathScope(pathname)
@@ -65,9 +86,6 @@ export async function proxy(request: NextRequest) {
     const response = NextResponse.next({
       request: { headers: request.headers },
     })
-    if (pathname.startsWith("/api/admin")) {
-      response.headers.set("Cache-Control", PRIVATE_NO_STORE)
-    }
 
     const supabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -92,12 +110,6 @@ export async function proxy(request: NextRequest) {
     } = await supabase.auth.getUser()
 
     if (!user) {
-      if (pathname.startsWith("/api/")) {
-        return NextResponse.json(
-          { error: "Non authentifié" },
-          { status: 401, headers: { "Cache-Control": PRIVATE_NO_STORE } },
-        )
-      }
       const url = request.nextUrl.clone()
       url.pathname = "/auth/login"
       url.searchParams.set("redirect", pathname)
@@ -116,10 +128,7 @@ export async function proxy(request: NextRequest) {
 
     if (!adminRole) {
       if (pathname.startsWith("/api/")) {
-        return NextResponse.json(
-          { error: "Forbidden" },
-          { status: 403, headers: { "Cache-Control": PRIVATE_NO_STORE } },
-        )
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 })
       }
       const url = request.nextUrl.clone()
       url.pathname = "/"
