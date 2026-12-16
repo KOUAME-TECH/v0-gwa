@@ -22,3 +22,10 @@ Matrice dans `lib/orders/admin-transitions.ts`. Avec le drapeau allumé, aucun r
 
 ## D2 — Recalcul SCG en masse
 `POST /api/admin/scg/recalculate` (super_admin, drapeau `scg_recalc`). Dry-run par défaut (aucune écriture). L'application exige `confirm: "RECALCULER"` et un motif de 10 caractères minimum, et elle est refusée en bloc (409) si un producteur actif serait écarté, c'est-à-dire s'il passe de bancable à non bancable ou tombe au palier « insuffisant » depuis un palier supérieur. Une ligne audit_logs est écrite avant toute écriture. Exclusions : cooldown 24 h, comptes suspendus, acheteurs sans vente.
+
+## Déploiement avant 110
+L'intégration Git de Vercel redéploie la prod à chaque merge sur main : ce code peut être en prod alors que 110 n'est pas appliquée (colonne `admin_roles.mfa_grace_until` et lignes des 6 drapeaux absentes).
+- Lignes de drapeaux absentes = drapeaux éteints (lecture fail-closed de `feature_flags`).
+- Tant que `admin_mfa_required` est éteint, `resolveAdminMfa` renvoie « non requis » avant toute lecture : aucune requête ne sélectionne `mfa_grace_until`, et `requireAdmin`, le layout admin et `/api/auth/admin-status` gardent le comportement actuel.
+- Test : `tests/backoffice-no-110.test.ts` (colonne et drapeaux absents simulés).
+- Ne jamais allumer `admin_mfa_required` avant d'avoir appliqué 110.
