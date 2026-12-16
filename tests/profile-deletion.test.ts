@@ -30,6 +30,7 @@ const state = {
   ors: [] as string[],
   updates: [] as { table: string; values: Record<string, unknown> }[],
   audits: [] as Record<string, unknown>[],
+  reqInserts: [] as Record<string, unknown>[],
   request: null as null | Record<string, unknown>,
 }
 
@@ -57,6 +58,7 @@ function chain(table: string) {
     },
     insert: (row: Record<string, unknown>) => {
       if (table === "audit_logs") state.audits.push(row)
+      if (table === "profile_deletion_requests") state.reqInserts.push(row)
       state.calls.push(`insert:${table}`)
       return { ...q, then: (r: any) => r({ error: table === "audit_logs" && state.auditError ? { code: "23514" } : null }), select: () => ({ single: async () => ({ data: { id: "req-1" }, error: null }) }) }
     },
@@ -175,6 +177,7 @@ import {
   canApproveProfileDeletion,
   canInitiateProfileDeletion,
   initiateDeletionBodySchema,
+  buildDeletionRequestBody,
 } from "@/lib/admin/profile-deletion"
 import {
   executeHardDelete,
@@ -209,6 +212,7 @@ beforeEach(() => {
   state.auditError = false
   state.unbanError = null
   state.calls = []
+  state.reqInserts = []
   state.selects = []
   state.ors = []
   state.updates = []
@@ -445,9 +449,40 @@ describe("POST /api/admin/users/[id]/deletion — inerte derrière le drapeau", 
     expect(r.body).toMatchObject({ code: "SESSION_REVOKE_FAILED", retryable: true })
   })
 
-  it("motif user_request choisi par un administrateur → grâce 30 j (origine gwa), jamais 14 j", async () => {
+  const trace = { request_channel: "email", request_received_at: "2026-12-01T10:00:00Z", identity_check_ref: "VERIF-001" }
+
+  it("QA P2.9 : motif user_request sans canal, date ou référence → 400, aucune écriture", async () => {
     state.flag = true
     const r = await call({ action: "soft_delete", reason_code: "user_request" })
+    expect(r.status).toBe(400)
+    expect(r.body).toMatchObject({ code: "USER_REQUEST_TRACE_REQUIRED" })
+    const r2 = await call({ action: "request_hard_delete", reason_code: "user_request", request_channel: "email" })
+    expect(r2.status).toBe(400)
+    expect(state.calls.filter((c: string) => c.startsWith("rpc:gwa_soft_delete_profile"))).toHaveLength(0)
+  })
+
+  it("QA P2.9 : motif user_request tracé → journal de la demande avec canal, date et référence", async () => {
+    state.flag = true
+    const r = await call({ action: "request_hard_delete", reason_code: "user_request", ...trace })
+    expect(r.status).toBe(200)
+    expect(state.reqInserts[0]).toMatchObject({ kind: "hard", reason_code: "user_request", ...trace })
+  })
+
+  it("page admin : corps user_request incomplet → non envoyé ; complet → canal, date ISO et référence", () => {
+    expect(buildDeletionRequestBody("soft_delete", "user_request", { channel: "", receivedAt: "", ref: "" }).ok).toBe(false)
+    expect(buildDeletionRequestBody("soft_delete", "user_request", { channel: "email", receivedAt: "2026-12-01T10:00", ref: "a b" }).ok).toBe(false)
+    const okBody = buildDeletionRequestBody("request_hard_delete", "user_request", { channel: "support", receivedAt: "2026-12-01T10:00", ref: "VERIF-002" })
+    expect(okBody.ok).toBe(true)
+    if (okBody.ok) {
+      expect(okBody.body).toMatchObject({ action: "request_hard_delete", reason_code: "user_request", request_channel: "support", identity_check_ref: "VERIF-002" })
+      expect(initiateDeletionBodySchema.safeParse(okBody.body).success).toBe(true)
+    }
+    expect(buildDeletionRequestBody("soft_delete", "fake_profile", { channel: "", receivedAt: "", ref: "" })).toEqual({ ok: true, body: { action: "soft_delete", reason_code: "fake_profile" } })
+  })
+
+  it("motif user_request choisi par un administrateur → grâce 30 j (origine gwa), jamais 14 j", async () => {
+    state.flag = true
+    const r = await call({ action: "soft_delete", reason_code: "user_request", ...trace })
     expect(r.status).toBe(200)
     expect(state.audits[0]).toMatchObject({ metadata: { reason_code: "user_request", origin: "gwa" } })
   })
@@ -587,12 +622,13 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     expect(state.audits.at(-1)).toMatchObject({ action: "hard_delete_refused", severity: "warning" })
   })
 
-  it("approbation de plus de 7 jours → 409 APPROVAL_EXPIRED, demande « expired », rien n'est supprimé", async () => {
+  it("approbation de plus de 7 jours → 409 APPROVAL_EXPIRED, nouvelle tâche d'approbation (réouverture SQL), rien n'est supprimé", async () => {
     state.approvedAt = new Date(Date.now() - 8 * 86400000).toISOString()
     const r = await run()
     expect(r).toMatchObject({ ok: false, status: 409, code: "APPROVAL_EXPIRED", retryable: false })
-    expect(state.updates.some((u) => u.values.status === "expired")).toBe(true)
-    expect(state.calls.filter((c) => c.startsWith("rpc:") || c === "auth.deleteUser")).toEqual([])
+    expect(state.calls).toContain("rpc:gwa_process_approval_expirations")
+    expect(state.updates.some((u) => u.values.status === "expired")).toBe(false)
+    expect(state.calls.filter((c) => (c.startsWith("rpc:") && c !== "rpc:gwa_process_approval_expirations") || c === "auth.deleteUser")).toEqual([])
   })
 
   it("approbation sans date → expirée (fail-closed)", async () => {

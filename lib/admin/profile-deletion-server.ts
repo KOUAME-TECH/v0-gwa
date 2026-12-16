@@ -143,6 +143,7 @@ export type DeletionRequestRow = {
   initiated_by: string
   approved_by: string | null
   approved_at?: string | null
+  approval_valid_until?: string | null
   attempt_count: number | null
 }
 
@@ -218,14 +219,21 @@ export async function liftLoginBan(authAdmin: AuthAdmin, userId: string): Promis
   }
 }
 
-/** Passe une approbation périmée en « expired » (nouvelle demande et nouvelle revue exigées). */
-export async function expireApproval(admin: Admin, req: DeletionRequestRow): Promise<void> {
-  const { error } = await admin
-    .from("profile_deletion_requests")
-    .update({ status: "expired", last_error: "APPROVAL_EXPIRED", last_attempt_at: new Date().toISOString() })
-    .eq("id", req.id)
-    .eq("status", "approved")
+/**
+ * Approbation périmée (avis Juridique B) : journalisée, puis NOUVELLE tâche d'approbation immédiate
+ * (retour « pending »), alerte ; grâce et date de demande inchangées ; escalade super_admin à 30 j.
+ * Fait en SQL (gwa_process_approval_expirations).
+ */
+export async function expireApproval(admin: Admin, _req: DeletionRequestRow): Promise<void> {
+  const { error } = await admin.rpc("gwa_process_approval_expirations")
   if (error) console.error("[profile-deletion] expire", String(error.code || "").slice(0, 20))
+}
+
+/** Repli (avis Juridique 2 et 3) : anonymisation irréversible / limitation de traitement. */
+export async function anonymizeFallback(admin: Admin, target: string, requestId: string): Promise<boolean> {
+  const { error } = await admin.rpc("gwa_anonymize_profile_fallback", { p_target: target, p_request: requestId })
+  if (error) console.error("[profile-deletion] repli anonymisation", String(error.code || "").slice(0, 20))
+  return !error
 }
 
 /**
@@ -282,7 +290,7 @@ export async function executeHardDelete(
   }
 
   // 0. Approbation valable 7 jours ; tentatives techniques plafonnées.
-  if (req.status === "approved" && isApprovalExpired(req.approved_at)) {
+  if (req.status === "approved" && isApprovalExpired(req.approved_at, Date.now(), req.grace_until, req.approval_valid_until)) {
     await expireApproval(admin, req)
     return refuse(409, "APPROVAL_EXPIRED", APPROVAL_EXPIRED_MESSAGE, false)
   }
@@ -311,7 +319,9 @@ export async function executeHardDelete(
   if (hasAccounting === true) {
     const { data: until } = await admin.rpc("gwa_profile_accounting_retention_until", { p_user_id: target })
     const suffix = typeof until === "string" ? ` Écritures conservées jusqu'au ${until}.` : ""
-    return refuse(409, "ACCOUNTING_PRESENT_NO_PSEUDONYMIZATION", `${HARD_DELETE_BLOCKED_MESSAGE}${suffix}`, true)
+    // QA P1.7 : limitation de traitement (effacement de ce qui n'est pas une pièce), profil déjà retiré des pages publiques.
+    const limited = await anonymizeFallback(admin, target, req.id)
+    return refuse(409, "ACCOUNTING_PRESENT_NO_PSEUDONYMIZATION", `${HARD_DELETE_BLOCKED_MESSAGE}${suffix}${limited ? " Limitation de traitement appliquée." : ""}`, true)
   }
 
   // 3 bis. Données liées par une FK NO ACTION / RESTRICT (messages, conversations, avis, commandes
@@ -321,7 +331,9 @@ export async function executeHardDelete(
   if (fkError || !Array.isArray(fkBlockers)) return fail(503, "LINKED_DATA_CHECK_FAILED", "Vérification des données liées impossible. Réessayez.")
   if (fkBlockers.length > 0) {
     const tables = (fkBlockers as string[]).map((t) => String(t).slice(0, 80))
-    return refuse(409, "LINKED_DATA_PRESENT", `${LINKED_DATA_PRESENT_MESSAGE} (${tables.join(", ")})`, false, { linked: tables })
+    // QA P1.6 : repli = anonymisation irréversible des champs identifiants (avis Juridique 3).
+    const anonymized = await anonymizeFallback(admin, target, req.id)
+    return refuse(409, "LINKED_DATA_PRESENT", `${LINKED_DATA_PRESENT_MESSAGE} (${tables.join(", ")})${anonymized ? " Anonymisation irréversible appliquée." : ""}`, false, { linked: tables, anonymized })
   }
 
   // 4. Compte auth (cascade profil)

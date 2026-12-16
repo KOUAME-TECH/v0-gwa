@@ -95,20 +95,78 @@ export function deletionAuditSeverity(action: string): AuditSeverity {
  */
 export const APPROVAL_VALID_DAYS = 7
 
-export function isApprovalExpired(approvedAt: string | null | undefined, now = Date.now()): boolean {
+export function isApprovalExpired(
+  approvedAt: string | null | undefined,
+  now = Date.now(),
+  graceUntil?: string | null,
+  approvalValidUntil?: string | null,
+): boolean {
+  // Avis Juridique B : fin de validité = max(approved_at, fin de grâce) + 7 jours (colonne approval_valid_until).
+  const v = approvalValidUntil ? Date.parse(approvalValidUntil) : Number.NaN
+  if (Number.isFinite(v)) return now > v
   const t = approvedAt ? Date.parse(approvedAt) : Number.NaN
   if (!Number.isFinite(t)) return true
-  return now - t > APPROVAL_VALID_DAYS * 86_400_000
+  const g = graceUntil ? Date.parse(graceUntil) : Number.NaN
+  const start = Number.isFinite(g) ? Math.max(t, g) : t
+  return now - start > APPROVAL_VALID_DAYS * 86_400_000
+}
+
+/** Canaux d'une demande de l'utilisateur (traçabilité, avis Juridique 1 : canal, date, référence). */
+export const USER_REQUEST_CHANNELS = ["email", "in_app", "support", "postal", "phone", "other"] as const
+
+/** Échéance absolue d'une demande de l'utilisateur : 30 jours après la demande (avis Juridique B). */
+export const USER_REQUEST_ABSOLUTE_DEADLINE_DAYS = 30
+
+export const IDENTITY_REVIEW_PENDING_MESSAGE =
+  "Votre compte est en cours de vérification. Certaines actions sont temporairement indisponibles ; contactez le support pour toute question."
+
+
+export const USER_REQUEST_CHANNEL_LABELS: Record<(typeof USER_REQUEST_CHANNELS)[number], string> = {
+  email: "E-mail",
+  in_app: "Depuis l'application",
+  support: "Support",
+  postal: "Courrier",
+  phone: "Téléphone",
+  other: "Autre",
+}
+
+export type UserRequestTrace = { request_channel: string; request_received_at: string; identity_check_ref: string }
+
+/**
+ * Corps envoyé par la page admin pour soft_delete / request_hard_delete / mark_fake_profile.
+ * Motif user_request (hors marquage) : ajoute canal, date (ISO) et référence ; renvoie une erreur
+ * si l'un manque, pour ne jamais envoyer une requête que l'API refuserait (400 USER_REQUEST_TRACE_REQUIRED).
+ */
+export function buildDeletionRequestBody(
+  action: "soft_delete" | "request_hard_delete" | "mark_fake_profile",
+  reason: string,
+  trace: { channel: string; receivedAt: string; ref: string },
+): { ok: true; body: Record<string, string> } | { ok: false; error: string } {
+  const body: Record<string, string> = { action, reason_code: reason }
+  if (reason !== "user_request" || action === "mark_fake_profile") return { ok: true, body }
+  const ref = trace.ref.trim()
+  const t = trace.receivedAt ? new Date(trace.receivedAt) : null
+  if (!trace.channel || !t || Number.isNaN(t.getTime()) || !/^[A-Za-z0-9_-]{3,64}$/.test(ref)) {
+    return { ok: false, error: "Motif « demande de l'utilisateur » : indiquez le canal, la date de réception et la référence de vérification d'identité (3 à 64 caractères)." }
+  }
+  return { ok: true, body: { ...body, request_channel: trace.channel, request_received_at: t.toISOString(), identity_check_ref: ref } }
 }
 
 /** Nombre maximal d'échecs techniques d'exécution (deleteUser, etc.) avant refus définitif. */
 export const MAX_PURGE_ATTEMPTS = 5
 
 /** Actions initiées depuis la section Utilisateurs (super_admin | support ; gels : super_admin). */
+/** Traçabilité d'un motif user_request : canal, date de réception, référence de vérification d'identité (QA P2.9). */
+const userRequestTraceShape = {
+  request_channel: z.enum(USER_REQUEST_CHANNELS).optional(),
+  request_received_at: z.string().datetime({ offset: true }).optional(),
+  identity_check_ref: z.string().regex(/^[A-Za-z0-9_-]{3,64}$/, "Référence : 3 à 64 caractères (lettres, chiffres, - ou _).").optional(),
+}
+
 export const initiateDeletionBodySchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("mark_fake_profile"), reason_code: deletionReasonCodeSchema }),
-  z.object({ action: z.literal("soft_delete"), reason_code: deletionReasonCodeSchema }),
-  z.object({ action: z.literal("request_hard_delete"), reason_code: deletionReasonCodeSchema }),
+  z.object({ action: z.literal("soft_delete"), reason_code: deletionReasonCodeSchema, ...userRequestTraceShape }),
+  z.object({ action: z.literal("request_hard_delete"), reason_code: deletionReasonCodeSchema, ...userRequestTraceShape }),
   z.object({ action: z.literal("place_hold"), hold_type: z.enum(HOLD_TYPES) }),
   z.object({ action: z.literal("release_hold"), hold_type: z.enum(HOLD_TYPES) }),
   // Réactivation (erreur, contestation pendant la grâce) : lève suppression logique, suspension et ban.
@@ -195,7 +253,7 @@ export const LINKED_DATA_PRESENT_MESSAGE =
   "Purge refusée : des données liées empêchent la suppression du compte (messages, conversations, avis, commandes sur mesure, litiges…). Leur anonymisation n'est pas encore disponible ; le profil reste supprimé logiquement. Ce refus n'est pas réessayable en l'état."
 
 export const APPROVAL_EXPIRED_MESSAGE =
-  "Approbation expirée (plus de 7 jours) : créez une nouvelle demande de purge, qui sera revue par un second administrateur."
+  "Approbation expirée : une nouvelle tâche d'approbation a été ouverte, à revoir par un second administrateur. Le délai de grâce n'est pas remis à zéro."
 
 export const MAX_ATTEMPTS_MESSAGE =
   "Trop d'échecs d'exécution pour cette demande : purge arrêtée. Vérifiez les données liées avant une nouvelle demande."

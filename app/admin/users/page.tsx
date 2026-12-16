@@ -57,6 +57,9 @@ import {
   DELETION_REASON_CODES,
   DELETION_REASON_LABELS,
   canInitiateProfileDeletion,
+  USER_REQUEST_CHANNELS,
+  USER_REQUEST_CHANNEL_LABELS,
+  buildDeletionRequestBody,
 } from "@/lib/admin/profile-deletion"
 import {
   ADMIN_ROLE_LABELS,
@@ -97,6 +100,9 @@ export default function AdminUsersPage() {
   const [suspendReason, setSuspendReason] = useState("")
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [deleteReason, setDeleteReason] = useState("")
+  const [traceChannel, setTraceChannel] = useState("")
+  const [traceReceivedAt, setTraceReceivedAt] = useState("")
+  const [traceRef, setTraceRef] = useState("")
   const [deleteMode, setDeleteMode] = useState<"soft_delete" | "request_hard_delete" | "mark_fake_profile">("soft_delete")
   const [actionLoading, setActionLoading] = useState(false)
   const [totalCount, setTotalCount] = useState(0)
@@ -309,13 +315,18 @@ export default function AdminUsersPage() {
 
   const handleDeleteProfile = async () => {
     if (!selectedUser || !deleteReason) return
+    const built = buildDeletionRequestBody(deleteMode, deleteReason, { channel: traceChannel, receivedAt: traceReceivedAt, ref: traceRef })
+    if (!built.ok) {
+      setDeleteError(built.error)
+      return
+    }
     setActionLoading(true)
     setDeleteError(null)
     try {
       const res = await fetch(`/api/admin/users/${selectedUser.id}/deletion`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: deleteMode, reason_code: deleteReason }),
+        body: JSON.stringify(built.body),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
@@ -747,6 +758,31 @@ export default function AdminUsersPage() {
                 ))}
               </select>
             </div>
+            {deleteReason === "user_request" && deleteMode !== "mark_fake_profile" ? (
+              <div className="space-y-2 rounded-md border p-3">
+                <p className="text-xs text-muted-foreground">
+                  Demande de l&apos;utilisateur : canal, date et référence de vérification d&apos;identité obligatoires (traçabilité). Aucune donnée personnelle dans la référence.
+                </p>
+                <Label htmlFor="trace-channel">Canal de la demande</Label>
+                <select
+                  id="trace-channel"
+                  className="w-full rounded-md border bg-background p-2 text-sm"
+                  value={traceChannel}
+                  onChange={(e) => setTraceChannel(e.target.value)}
+                >
+                  <option value="">Choisir un canal…</option>
+                  {USER_REQUEST_CHANNELS.map((c) => (
+                    <option key={c} value={c}>
+                      {USER_REQUEST_CHANNEL_LABELS[c]}
+                    </option>
+                  ))}
+                </select>
+                <Label htmlFor="trace-date">Date de réception</Label>
+                <Input id="trace-date" type="datetime-local" value={traceReceivedAt} onChange={(e) => setTraceReceivedAt(e.target.value)} />
+                <Label htmlFor="trace-ref">Référence de vérification d&apos;identité</Label>
+                <Input id="trace-ref" value={traceRef} maxLength={64} onChange={(e) => setTraceRef(e.target.value)} placeholder="Ex. VERIF-2026-001" />
+              </div>
+            ) : null}
             {deleteError ? (
               <p className="text-sm text-destructive" role="alert">
                 {deleteError}
@@ -760,7 +796,13 @@ export default function AdminUsersPage() {
             <Button
               variant="destructive"
               onClick={handleDeleteProfile}
-              disabled={actionLoading || !deleteReason}
+              disabled={
+                actionLoading ||
+                !deleteReason ||
+                (deleteReason === "user_request" &&
+                  deleteMode !== "mark_fake_profile" &&
+                  !buildDeletionRequestBody(deleteMode, deleteReason, { channel: traceChannel, receivedAt: traceReceivedAt, ref: traceRef }).ok)
+              }
             >
               {actionLoading ? "Traitement…" : "Confirmer"}
             </Button>
