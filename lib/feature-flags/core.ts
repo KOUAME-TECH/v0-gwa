@@ -24,6 +24,11 @@ export const KNOWN_FEATURE_FLAGS = [
   "video_calls",
   "eudr_tracking",
   "profile_deletion",
+  // 099 (lot A #104) et 100 (D4 #105) : éteints par défaut.
+  "config_registry",
+  "maintenance_mode",
+  "four_eyes_pricing",
+  "four_eyes_payouts",
 ] as const
 
 export type FeatureFlagKey = (typeof KNOWN_FEATURE_FLAGS)[number]
@@ -115,3 +120,24 @@ export function walletPathScope(pathname: string): "page" | "api" | null {
 
 /** Destination quand une page wallet est masquée. */
 export const WALLET_DISABLED_REDIRECT = "/dashboard"
+
+/** Coupe-circuit global (099, D5) : lu par le proxy, fail-closed = site normal. */
+export const MAINTENANCE_FLAG = "maintenance_mode" as const
+export const MAINTENANCE_PAGE = "/maintenance"
+
+const MAINTENANCE_EXEMPT_PREFIXES = [
+  "/admin",
+  "/api/admin",
+  "/auth",
+  "/api/auth",
+  "/api/webhooks",
+  "/api/cron",
+  "/api/health",
+  MAINTENANCE_PAGE,
+]
+
+/** Portée du coupe-circuit pour un chemin : page, api, ou null (exempté : back-office, auth, webhooks, cron, santé). */
+export function maintenancePathScope(pathname: string): "page" | "api" | null {
+  if (MAINTENANCE_EXEMPT_PREFIXES.some((p) => pathname === p || pathname.startsWith(p + "/"))) return null
+  return pathname.startsWith("/api/") ? "api" : "page"
+}
