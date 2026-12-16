@@ -69,10 +69,13 @@ peut lancer.
 
 | Élément | Valeur |
 |---|---|
-| Date de création | à compléter |
-| Date d'expiration | à compléter (création + 30 jours au plus) |
-| Prochaine rotation | à compléter |
-| Responsable | à compléter |
+| Nom | gh-actions-v0-gwa-prod |
+| Portée | équipe Vercel KOUAME TECH (kouametech) |
+| Stockage | secret de l'environment GitHub « Production », pas au niveau du repo (le repo n'a aucun secret) |
+| Date de création | 16/12/2026 vers 14:31 (heure d'Abidjan, UTC+0) |
+| Date d'expiration | 15/01/2027 |
+| Prochaine rotation | au plus tard le 15/01/2027 |
+| Responsable | GWA Super App Coordinator |
 
 Ne noter ici que des dates et un nom de responsable, jamais la valeur du token.
 
