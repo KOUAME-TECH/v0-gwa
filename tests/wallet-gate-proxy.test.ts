@@ -7,7 +7,8 @@ const updateSession = vi.fn(async () => NextResponse.next())
 vi.mock("@/lib/supabase/middleware", () => ({ updateSession }))
 vi.mock("@/lib/feature-flags/core", async (orig) => {
   const actual = await orig<typeof import("@/lib/feature-flags/core")>()
-  return { ...actual, fetchFeatureFlag: async () => flag.enabled }
+  // maintenance_mode (099) reste éteint : ce test ne porte que sur le drapeau wallet.
+  return { ...actual, fetchFeatureFlag: async (key: string) => (key === "maintenance_mode" ? false : flag.enabled) }
 })
 
 describe("proxy — wallet masqué", () => {
