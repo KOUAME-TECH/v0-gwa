@@ -2,6 +2,7 @@
 -- Compatible PG < 17 : MAINTAIN est lu dans les ACL (aclexplode), sans appeler has_table_privilege(..., 'MAINTAIN').
 -- « effectif » = droit direct, ou droit donné à PUBLIC, ou détenu par le propriétaire.
 -- Après application : chaque ligne « après » doit afficher ok = true.
+-- Révision du 16/12/2026 (suivi post-application) : le contrôle « service_role garde MAINTAIN » exclut les 9 tables créées par 093.
 
 -- ===== Avant application (préconditions, état prod du 16/12/2026) =====
 -- attendu : maintain_avant = 65 relations, seq_select_update_avant = 2 séquences.
@@ -28,10 +29,21 @@ SELECT 'après: aucun MAINTAIN direct ou via PUBLIC pour anon/authenticated dans
            AND a.privilege_type = 'MAINTAIN'
            AND (a.grantee = 0 OR pg_get_userbyid(a.grantee) IN ('anon','authenticated'))) AS ok
 UNION ALL
-SELECT 'après: service_role garde MAINTAIN sur toutes les tables public',
+SELECT 'après: service_role garde MAINTAIN sur toutes les tables public (hors 9 tables 093, voir commentaire)',
        NOT EXISTS (
          SELECT 1 FROM rel
          WHERE rel.relkind IN ('r','p','m')
+           -- Suivi du 16/12/2026 : après 093, service_role n'a volontairement ni TRUNCATE ni MAINTAIN
+           -- sur les 9 tables de la suppression de profils (093 fait REVOKE ALL … FROM service_role puis
+           -- ne rend que SELECT / INSERT / UPDATE, pour protéger le journal). Ces 9 tables sont exclues
+           -- de CE contrôle uniquement ; les contrôles anon / authenticated ci-dessus portent toujours sur elles.
+           --   profile_deletion_events, profile_deletion_holds, profile_deletion_markers,
+           --   profile_deletion_requests, profile_deletion_settings, profile_identity_blocklist,
+           --   profile_identity_reviews, profile_purge_pseudonyms, profile_storage_erasure_queue
+           AND rel.relname NOT IN (
+           'profile_deletion_events', 'profile_deletion_holds', 'profile_deletion_markers',
+           'profile_deletion_requests', 'profile_deletion_settings', 'profile_identity_blocklist',
+           'profile_identity_reviews', 'profile_purge_pseudonyms', 'profile_storage_erasure_queue')
            AND NOT (rel.relowner = 'service_role'::regrole
                     OR EXISTS (SELECT 1 FROM aclexplode(rel.relacl) a
                                WHERE a.privilege_type = 'MAINTAIN'

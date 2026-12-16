@@ -1,4 +1,5 @@
 -- 095 : vérification LECTURE SEULE (SELECT uniquement). À lancer avant et après application.
+-- Révision du 16/12/2026 (suivi post-application) : le contrôle « service_role garde TRUNCATE » exclut les 9 tables créées par 093.
 -- Sections « avant » et « après » : chaque ligne doit afficher ok = true.
 -- Section « instantané » : liste des droits par relation, à comparer au relevé du 16/12/2026 (description de la PR).
 
@@ -31,8 +32,20 @@ SELECT 'après: aucun TRUNCATE/REFERENCES/TRIGGER pour PUBLIC dans public',
          SELECT 1 FROM rel JOIN pg_class c ON c.oid = rel.oid CROSS JOIN aclexplode(c.relacl) a
          WHERE a.grantee = 0 AND a.privilege_type IN ('TRUNCATE','REFERENCES','TRIGGER'))
 UNION ALL
-SELECT 'après: service_role garde TRUNCATE sur toutes les tables public',
-       NOT EXISTS (SELECT 1 FROM rel WHERE rel.relkind IN ('r','p') AND NOT has_table_privilege('service_role', rel.oid, 'TRUNCATE'))
+SELECT 'après: service_role garde TRUNCATE sur toutes les tables public (hors 9 tables 093, voir commentaire)',
+       NOT EXISTS (SELECT 1 FROM rel WHERE rel.relkind IN ('r','p')
+           -- Suivi du 16/12/2026 : après 093, service_role n'a volontairement ni TRUNCATE ni MAINTAIN
+           -- sur les 9 tables de la suppression de profils (093 fait REVOKE ALL … FROM service_role puis
+           -- ne rend que SELECT / INSERT / UPDATE, pour protéger le journal). Ces 9 tables sont exclues
+           -- de CE contrôle uniquement ; les contrôles anon / authenticated ci-dessus portent toujours sur elles.
+           --   profile_deletion_events, profile_deletion_holds, profile_deletion_markers,
+           --   profile_deletion_requests, profile_deletion_settings, profile_identity_blocklist,
+           --   profile_identity_reviews, profile_purge_pseudonyms, profile_storage_erasure_queue
+           AND rel.relname NOT IN (
+           'profile_deletion_events', 'profile_deletion_holds', 'profile_deletion_markers',
+           'profile_deletion_requests', 'profile_deletion_settings', 'profile_identity_blocklist',
+           'profile_identity_reviews', 'profile_purge_pseudonyms', 'profile_storage_erasure_queue')
+         AND NOT has_table_privilege('service_role', rel.oid, 'TRUNCATE'))
 UNION ALL
 SELECT 'après: platform_settings lisible par anon/authenticated comme avant (SELECT conservé)',
        has_table_privilege('anon', 'public.platform_settings', 'SELECT')

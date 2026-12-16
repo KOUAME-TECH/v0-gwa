@@ -169,4 +169,111 @@ if (!HAS095) {
   }
 }
 
+// ---- Suivi du 16/12/2026 : verify 096 (et 095) rejoués APRÈS 093 (ordre prod : 095, 096, 094, 093) ----
+// 093 crée 9 tables et fait REVOKE ALL … FROM service_role avant de ne rendre que SELECT/INSERT/UPDATE :
+// service_role n'y a donc ni TRUNCATE ni MAINTAIN, ce qui est voulu. Le contrôle « service_role garde … »
+// exclut ces 9 tables nommées ; les autres contrôles restent inchangés. On vérifie aussi que l'exclusion
+// ne masque rien : une table hors liste sans TRUNCATE/MAINTAIN pour service_role, ou un droit sensible
+// rendu à anon/authenticated sur une des 9 tables, fait toujours échouer le verify.
+{
+  console.log("=== suivi : 093 puis verify 095/096")
+  const VERIFY095 = rd("tests/095_revoke_truncate_defaults_verify.sql")
+  const FIXTURE095 = rd("tests/fixtures/095_prod_acl_public_2026-12-16.sql")
+  const T093 = [
+    "profile_deletion_events", "profile_deletion_holds", "profile_deletion_markers",
+    "profile_deletion_requests", "profile_deletion_settings", "profile_identity_blocklist",
+    "profile_identity_reviews", "profile_purge_pseudonyms", "profile_storage_erasure_queue",
+  ]
+  const db = new PGlite()
+  await db.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+    grant usage on schema public to anon, authenticated, service_role;`)
+  await db.exec(FIXTURE)
+  if (HAS095) { await db.exec(UP095); ok("095 appliquée") }
+  await db.exec(UP); ok("096 appliquée")
+  await db.exec(`
+    -- Droits posés par 093 sur ses 9 tables, recopiés de 093_profile_soft_delete.sql (CREATE TABLE + REVOKE/GRANT).
+    CREATE TABLE IF NOT EXISTS public.profile_deletion_events (id bigint primary key);
+    ALTER TABLE public.profile_deletion_events ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_deletion_holds (id bigint primary key);
+    ALTER TABLE public.profile_deletion_holds ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_deletion_markers (id bigint primary key);
+    ALTER TABLE public.profile_deletion_markers ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_deletion_requests (id bigint primary key);
+    ALTER TABLE public.profile_deletion_requests ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_deletion_settings (id bigint primary key);
+    ALTER TABLE public.profile_deletion_settings ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_identity_blocklist (id bigint primary key);
+    ALTER TABLE public.profile_identity_blocklist ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_identity_reviews (id bigint primary key);
+    ALTER TABLE public.profile_identity_reviews ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_purge_pseudonyms (id bigint primary key);
+    ALTER TABLE public.profile_purge_pseudonyms ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS public.profile_storage_erasure_queue (id bigint primary key, status text, last_error text, done_at timestamptz);
+    ALTER TABLE public.profile_storage_erasure_queue ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON TABLE public.profile_deletion_requests FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.profile_deletion_requests TO service_role;
+    REVOKE ALL ON TABLE public.profile_deletion_holds FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.profile_deletion_holds TO service_role;
+    REVOKE ALL ON TABLE public.profile_deletion_settings FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, UPDATE ON TABLE public.profile_deletion_settings TO service_role;
+    REVOKE ALL ON TABLE public.profile_identity_reviews FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, UPDATE ON TABLE public.profile_identity_reviews TO service_role;
+    REVOKE ALL ON TABLE public.profile_identity_blocklist FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT ON TABLE public.profile_identity_blocklist TO service_role;
+    REVOKE ALL ON TABLE public.profile_deletion_markers FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT ON TABLE public.profile_deletion_markers TO service_role;
+    REVOKE ALL ON TABLE public.profile_deletion_events FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, INSERT ON TABLE public.profile_deletion_events TO service_role;
+    REVOKE ALL ON TABLE public.profile_purge_pseudonyms FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT ON TABLE public.profile_purge_pseudonyms TO service_role;
+    REVOKE ALL ON TABLE public.profile_storage_erasure_queue FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT ON TABLE public.profile_storage_erasure_queue TO service_role;
+    GRANT UPDATE (status, last_error, done_at) ON TABLE public.profile_storage_erasure_queue TO service_role;
+  `)
+  ok("droits des 9 tables de 093 reproduits (après 095/096, comme en prod)")
+  {
+    const r = await db.query(`select count(*)::int as n from pg_class c join pg_namespace ns on ns.oid = c.relnamespace
+      where ns.nspname = 'public' and c.relkind = 'r' and c.relname = any($1)
+        and not has_table_privilege('service_role', c.oid, 'TRUNCATE')`, [T093])
+    eq("093 : service_role sans TRUNCATE sur les 9 tables (voulu)", r.rows[0].n, 9)
+  }
+  const summary = async (verifySql) => {
+    const rows = (await db.exec(verifySql))[0].rows
+    return { n: rows.length, ok: rows.filter((r) => r.ok === true).length, bad: rows.filter((r) => r.ok !== true).map((r) => r.check) }
+  }
+  let s = await summary(VERIFY095)
+  s.n === 8 && s.ok === 8 ? ok("verify 095 après 093 : 8/8 ok") : ko("verify 095 après 093 : " + JSON.stringify(s))
+  {
+    s = await summary(VERIFY)
+    s.n === 8 && s.ok === 8 ? ok("verify 096 après 093 : 8/8 ok") : ko("verify 096 après 093 : " + JSON.stringify(s))
+  }
+
+  // L'exclusion ne masque pas une perte de droit sur une autre table.
+  await db.exec(`revoke truncate on public.orders from service_role`)
+  s = await summary(VERIFY095)
+  s.bad.length === 1 && /service_role garde TRUNCATE/.test(s.bad[0]) ? ok("hors liste : service_role sans TRUNCATE sur orders → verify 095 en échec (7/8)") : ko("hors liste TRUNCATE : " + JSON.stringify(s))
+  await db.exec(`grant truncate on public.orders to service_role`)
+  {
+    await db.exec(`revoke maintain on public.orders from service_role`)
+    s = await summary(VERIFY)
+    s.bad.length === 1 && /service_role garde MAINTAIN/.test(s.bad[0]) ? ok("hors liste : service_role sans MAINTAIN sur orders → verify 096 en échec (7/8)") : ko("hors liste MAINTAIN : " + JSON.stringify(s))
+    await db.exec(`grant maintain on public.orders to service_role`)
+  }
+
+  // Les contrôles anon / authenticated portent toujours sur les 9 tables de 093.
+  await db.exec(`grant truncate on public.profile_deletion_events to authenticated`)
+  s = await summary(VERIFY095)
+  s.bad.some((c) => /aucun TRUNCATE\/REFERENCES\/TRIGGER anon\/authenticated/.test(c)) ? ok("table 093 : TRUNCATE rendu à authenticated → verify 095 en échec") : ko("table 093 TRUNCATE authenticated : " + JSON.stringify(s))
+  await db.exec(`revoke truncate on public.profile_deletion_events from authenticated`)
+  {
+    await db.exec(`grant maintain on public.profile_identity_blocklist to anon`)
+    s = await summary(VERIFY)
+    s.bad.some((c) => /aucun MAINTAIN/.test(c)) ? ok("table 093 : MAINTAIN rendu à anon → verify 096 en échec") : ko("table 093 MAINTAIN anon : " + JSON.stringify(s))
+    await db.exec(`revoke maintain on public.profile_identity_blocklist from anon`)
+  }
+  s = await summary(VERIFY095)
+  s.ok === 8 ? ok("retour à l'état prod : verify 095 8/8") : ko("retour : " + JSON.stringify(s))
+  await db.close()
+}
+
 console.log(fails === 0 ? "\nTOUS LES CONTRÔLES SONT OK" : `\n${fails} ÉCHEC(S)`)
