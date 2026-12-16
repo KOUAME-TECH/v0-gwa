@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
-import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
-import { canEditCommercialSettings } from "@/lib/auth/admin-permissions"
+import { canEditCommercialSettings, isSuperAdmin } from "@/lib/auth/admin-permissions"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { platformPricingFromRows } from "@/lib/pricing/margin-simulator"
