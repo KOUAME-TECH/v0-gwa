@@ -10,6 +10,9 @@ import {
   isFactoringEnabled,
 } from "@/lib/factoring/flag"
 import { factoringQueuePriority } from "@/lib/pricing/entitlements"
+import { getFeatureFlag } from "@/lib/feature-flags/server"
+import { ADMIN_PII_MASKING_FLAG } from "@/lib/feature-flags/backoffice"
+import { maskPiiFields } from "@/lib/admin/pii"
 import {
   canUseAdvancedCoopFeatures,
   evaluateCoopQualification,
@@ -74,6 +77,14 @@ export async function GET(request: NextRequest) {
           Date.parse(String(a.created_at)) - Date.parse(String(b.created_at))
         )
       })
+      // B2 (#107) : masquage seulement (le drapeau factoring reste éteint, rien n'est réactivé).
+      if (await getFeatureFlag(ADMIN_PII_MASKING_FLAG)) {
+        const masked = sorted.map((r) => {
+          const req = (r as { requester?: Record<string, unknown> | null }).requester
+          return req ? { ...r, requester: maskPiiFields(req) } : r
+        })
+        return json({ requests: masked, is_admin: true, factoring_enabled: enabled, piiMasked: true })
+      }
       return json({ requests: sorted, is_admin: true, factoring_enabled: enabled })
     }
 

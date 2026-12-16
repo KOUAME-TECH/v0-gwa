@@ -14,6 +14,7 @@ import { formatDistanceToNow } from "date-fns"
 import { fr } from "date-fns/locale"
 import { createClient } from "@/lib/supabase/client"
 import { canPerformAdminAction, isAdminRole, type AdminRole } from "@/lib/auth/admin-permissions"
+import { PiiValue } from "@/components/admin/pii-value"
 
 interface Requester {
   id: string
@@ -58,6 +59,7 @@ export default function AdminFactoringPage() {
   const [notes, setNotes] = useState("")
   const [processing, setProcessing] = useState(false)
   const [callerRole, setCallerRole] = useState<AdminRole | null>(null)
+  const [piiMasked, setPiiMasked] = useState(false)
   const [factoringEnabled, setFactoringEnabled] = useState(true)
   const [decisionError, setDecisionError] = useState<string | null>(null)
 
@@ -86,6 +88,7 @@ export default function AdminFactoringPage() {
     const res = await fetch("/api/factoring?scope=all")
     const data = await res.json().catch(() => ({}))
     setRequests(data.requests || [])
+    setPiiMasked(data.piiMasked === true)
     setFactoringEnabled(data.factoring_enabled !== false)
     setLoading(false)
   }
@@ -267,7 +270,12 @@ export default function AdminFactoringPage() {
               <div className="p-4 bg-muted rounded-lg space-y-1">
                 <p className="font-semibold">{selected.requester?.full_name || "Utilisateur"}</p>
                 <p className="text-sm text-muted-foreground">
-                  {selected.requester?.phone || "—"} · {selected.requester?.city || "—"}
+                  {piiMasked && selected.requester?.phone ? (
+                    <PiiValue value={selected.requester.phone} masked targetType="profile" targetId={selected.requester.id} field="phone" />
+                  ) : (
+                    selected.requester?.phone || "—"
+                  )}{" "}
+                  · {selected.requester?.city || "—"}
                 </p>
                 <p className="text-2xl font-bold mt-2">{fcfa(selected.amount_fcfa)}</p>
                 <p className="text-sm">

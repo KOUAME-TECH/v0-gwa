@@ -9,6 +9,16 @@ import {
   isAdminRole,
   isSuperAdmin,
 } from "@/lib/auth/admin-permissions"
+import { resolveAdminMfa } from "@/lib/auth/admin-mfa-server"
+import type { AdminMfaDecision } from "@/lib/auth/admin-mfa"
+
+export type RequireAdminOptions = {
+  /**
+   * Ne pas appliquer le contrôle MFA (B1, drapeau admin_mfa_required). Réservé aux routes
+   * qui servent à l'enrôlement ou au statut (/api/auth/admin-status).
+   */
+  skipMfa?: boolean
+}
 
 export { ADMIN_NO_STORE, ADMIN_NO_STORE_VALUE, adminJson, denyAdminAccess } from "@/lib/auth/admin-response"
 
@@ -26,7 +36,7 @@ export async function requireUser() {
 }
 
 /** Admin actif requis — utilise service role pour lecture fiable des rôles */
-export async function requireAdmin() {
+export async function requireAdmin(options: RequireAdminOptions = {}) {
   const base = await requireUser()
   if (!base.user) return { ...base, isAdmin: false as const }
 
@@ -58,6 +68,21 @@ export async function requireAdmin() {
     }
   }
 
+  // B1 (#106) : drapeau éteint → aucune lecture supplémentaire, accès inchangé.
+  let mfa: AdminMfaDecision | null = null
+  if (!options.skipMfa) {
+    mfa = await resolveAdminMfa({ supabase: base.supabase, admin, roleId: String(role.id) })
+    if (mfa.blocked) {
+      return {
+        user: base.user,
+        supabase: base.supabase,
+        error: "Vérification MFA requise" as const,
+        isAdmin: false as const,
+        mfa,
+      }
+    }
+  }
+
   return {
     user: base.user,
     supabase: base.supabase,
@@ -65,6 +90,7 @@ export async function requireAdmin() {
     role: { ...role, role: role.role as AdminRole },
     error: null,
     isAdmin: true as const,
+    mfa,
   }
 }
 

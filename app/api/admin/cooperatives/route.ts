@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
 import { denyAdminAccess } from "@/lib/auth/admin-response"
+import { getFeatureFlag } from "@/lib/feature-flags/server"
+import { ADMIN_PII_MASKING_FLAG } from "@/lib/feature-flags/backoffice"
+import { maskPiiFields } from "@/lib/admin/pii"
 
 const NO_STORE = { "Cache-Control": "private, no-store" }
 
@@ -22,6 +25,13 @@ export async function GET() {
     if (error) {
       console.error("[api/admin/cooperatives GET]", error.message)
       return NextResponse.json({ error: "Lecture des coopératives impossible" }, { status: 500, headers: NO_STORE })
+    }
+    // B2 (#107) : drapeau éteint → réponse inchangée ; allumé → téléphone et e-mail masqués.
+    if (await getFeatureFlag(ADMIN_PII_MASKING_FLAG)) {
+      return NextResponse.json(
+        { cooperatives: (data ?? []).map((c) => maskPiiFields(c as Record<string, unknown>)), piiMasked: true },
+        { headers: NO_STORE },
+      )
     }
     return NextResponse.json({ cooperatives: data ?? [] }, { headers: NO_STORE })
   } catch (err) {

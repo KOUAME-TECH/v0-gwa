@@ -11,6 +11,9 @@ import {
   profileDeletionAvailability,
   profileListColumns,
 } from "@/lib/admin/profile-deletion-server"
+import { getFeatureFlag } from "@/lib/feature-flags/server"
+import { ADMIN_PII_MASKING_FLAG } from "@/lib/feature-flags/backoffice"
+import { canRevealPii, maskPiiFields } from "@/lib/admin/pii"
 
 type AdminClient = ReturnType<typeof createAdminClient>
 type ProfileRow = { id: string } & Record<string, unknown>
@@ -46,12 +49,20 @@ export async function GET(request: NextRequest) {
     const deletionAvailable =
       canInitiateProfileDeletion(gate.role.role) && (await profileDeletionAvailability(admin)).ok
     const profileDeletion = { enabled: deletionAvailable, schema: withDeletion }
+    // B2 (#107) : drapeau éteint → réponse inchangée. Allumé → e-mails masqués ; recherche par
+    // e-mail / téléphone réservée aux rôles autorisés à révéler (sinon : nom seulement).
+    const piiMasked = await getFeatureFlag(ADMIN_PII_MASKING_FLAG)
+    const mask = (rows: ProfileRow[]) => (piiMasked ? rows.map((r) => maskPiiFields(r)) : rows)
+    const searchFilter =
+      piiMasked && !canRevealPii(gate.role.role)
+        ? `full_name.ilike.%${q}%`
+        : `full_name.ilike.%${q}%,email.ilike.%${q}%,phone.ilike.%${q}%`
 
     if (q) {
       const { data, error } = await admin
         .from("profiles")
         .select(columns)
-        .or(`full_name.ilike.%${q}%,email.ilike.%${q}%,phone.ilike.%${q}%`)
+        .or(searchFilter)
         .order("created_at", { ascending: false })
         .limit(50)
 
@@ -61,10 +72,11 @@ export async function GET(request: NextRequest) {
 
       const enriched = await enrichWithAdminRoles(admin, (data || []) as unknown as ProfileRow[])
       return NextResponse.json({
-        users: enriched,
+        users: mask(enriched),
         total: enriched.length,
         callerRole: gate.role.role,
         profileDeletion,
+        ...(piiMasked ? { piiMasked: true } : {}),
       })
     }
 
@@ -94,10 +106,11 @@ export async function GET(request: NextRequest) {
 
     const enriched = await enrichWithAdminRoles(admin, (data || []) as unknown as ProfileRow[])
     return NextResponse.json({
-      users: enriched,
+      users: mask(enriched),
       total: count || 0,
       callerRole: gate.role.role,
       profileDeletion,
+      ...(piiMasked ? { piiMasked: true } : {}),
     })
   } catch (err) {
     console.error("[api/admin/users GET]", err)
