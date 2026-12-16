@@ -63,14 +63,36 @@ toutes les tables de `public` à RLS où `authenticated` a un droit d'écriture 
 - QA P2.9 : motif `user_request` seulement avec canal, date de réception et référence de vérification d'identité
   (contrainte SQL, API, champs dans la page admin).
 
+## 5 bis. QA @f0ffae8 (16/12)
+- Course purge / restauration / gel / litige : `gwa_claim_purge` (verrous FOR UPDATE sur la demande puis le profil, revérification
+  complète) juste avant `deleteUser`, puis `trg_00_purge_recheck` (BEFORE DELETE sur `auth.users`) refait la même vérification
+  dans la transaction de suppression. La restauration (demande `cancelled`) ou un gel / litige / expiration intercalés font
+  échouer la suppression sans rien supprimer (`PURGE_STATE_CHANGED`, journalisé). Gels et litiges verrouillent la ligne `profiles`.
+  Seule la dernière purge réclamée d'un compte est contrôlée ; les autres suppressions de compte ne sont pas touchées.
+- Fonctions SECURITY DEFINER exécutables par `authenticated` qui écrivent (catalogue prod du 16/12 + migrations du dépôt) :
+  `mark_messages_read`, `respond_to_price_offer` (contrôle `gwa_current_member_blocked()` ajouté au début, rollback = définition
+  prod). `request_manual_payout` (065) : EXECUTE révoqué en prod, non modifiée. Les autres DEFINER écrivantes du dépôt sont
+  service_role seulement. Le verify liste toute fonction DEFINER écrivante exécutable par authenticated sans ce contrôle (attendu : aucune).
+- `storage.objects` : policies RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated (compte supprimé, suspendu ou en revue).
+- Repli : messages, KYC (`verification_requests.documents` et notes), fichiers (file `profile_storage_erasure_queue`, suppression
+  par l'API avec le client Storage service_role ; buckets `orders` et `documents` conservés si le profil a des écritures),
+  identité auth anonymisée (voir §6).
+- Marqueur de grâce `profile_deletion_markers` (id de profil, date, code motif ; aucune donnée personnelle) pour **tous** les motifs,
+  `user_request` compris, distinct des empreintes : une ligne `profiles` recréée pendant la grâce reprend `deleted_at` et le
+  blocage. Supprimé à la restauration et à la purge (cascade depuis `auth.users`). Toujours aucune empreinte pour une demande du titulaire.
+- Fenêtre résiduelle documentée : un litige ouvert sur une commande dont l'acheteur ou le vendeur n'est pas `opened_by` verrouille
+  aussi les deux profils de la commande (trigger) ; un blocage créé par un autre chemin que gels / litiges / commandes n'est vu
+  qu'à la revérification (dans la transaction de suppression).
+
 ## 6. À confirmer par Juridique et l'avocat
 - Durée de conservation des empreintes : 5 ans après la purge au maximum, paramétrable. **À valider par Juridique.**
 - Contradiction : le principe de conception « pseudonymiser, jamais anonymiser » s'oppose au repli par **anonymisation
   irréversible** prévu par l'avis Juridique (§3) quand une FK empêche la purge, repli lui-même « à faire confirmer par l'avocat ».
   Choix validé : suivre le texte de Juridique. À confirmer par l'avocat (la loi parle d'effacement sans définir l'anonymisation).
-- Le repli ne peut pas supprimer le compte d'authentification tant que les FK bloquantes existent : le compte reste banni.
+- Le repli ne peut pas supprimer le compte d'authentification tant que les FK bloquantes existent. Choix (QA 16/12) : identité auth **anonymisée de façon non réversible** (e-mail = `pseudo_id aléatoire@deleted.invalid`, téléphone effacé, mot de passe invalidé, métadonnées vidées, identités OAuth supprimées, ban ≈ 100 ans, sessions révoquées). La ligne technique subsiste sans donnée identifiante (avis §3 : « la ligne technique peut subsister »). Réactivation alors refusée. **À confirmer par l'avocat.**
 - Rotation du sel : incompatible avec des empreintes déjà calculées sans les identifiants d'origine ; procédure à définir.
-- Correspondance `profile_purge_pseudonyms` : durée de conservation à aligner sur le journal (5 ans) — à confirmer.
+- Correspondance `profile_purge_pseudonyms` : durée paramétrable `profile_deletion_settings.pseudonym_retention_years` (défaut 5 ans = journal d'audit, bornes 1 à 10), conservée tant qu'un gel est actif, détruite par `gwa_pseudonyms_purge_expired()`. **À valider par Juridique** (5 ans d'audit ou 10 ans comptables pour les auteurs d'écritures).
+- Messages au repli : contenu remplacé par « [message supprimé] », média retiré, auteur gardé sous son identifiant (profil anonymisé = pseudonyme). Lecture de l'avis §2 (« effacement … messages ») ; suppression complète impossible sans casser les conversations de l'autre partie. À confirmer.
 
 ## 7. Suites non-code (mise en service)
 1. Clause expresse dans les CGU (base : exécution du contrat, art. 14) couvrant les empreintes anti-réinscription.

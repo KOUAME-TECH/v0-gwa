@@ -10,6 +10,7 @@ import {
   PROFILE_DELETION_DISABLED_MESSAGE,
   PROFILE_DELETION_FLAG,
   PURGE_BLOCKER_MESSAGES,
+  PURGE_STATE_CHANGED_MESSAGE,
   deletionAuditSeverity,
   isApprovalExpired,
 } from "@/lib/admin/profile-deletion"
@@ -229,11 +230,88 @@ export async function expireApproval(admin: Admin, _req: DeletionRequestRow): Pr
   if (error) console.error("[profile-deletion] expire", String(error.code || "").slice(0, 20))
 }
 
-/** Repli (avis Juridique 2 et 3) : anonymisation irréversible / limitation de traitement. */
+/** Profondeur maximale parcourue sous le préfixe d'un membre (ex. chat-media/{uid}/{conversation}/fichier). */
+const STORAGE_ERASE_MAX_DEPTH = 4
+const STORAGE_LIST_LIMIT = 1000
+
+/** Liste récursive (bornée) des objets sous un préfixe, avec le client Storage service_role. */
+async function listStoragePaths(bucket: { list: (p: string, o: { limit: number }) => Promise<{ data: { name: string; id: string | null }[] | null; error: unknown }> }, prefix: string, depth = 0): Promise<string[] | null> {
+  const folder = prefix.replace(/\/$/, "")
+  const { data, error } = await bucket.list(folder, { limit: STORAGE_LIST_LIMIT })
+  if (error || !Array.isArray(data)) return null
+  const out: string[] = []
+  for (const item of data) {
+    const path = `${folder}/${item.name}`
+    if (item.id === null) {
+      // Dossier (Storage ne renvoie pas d'id pour un préfixe).
+      if (depth + 1 >= STORAGE_ERASE_MAX_DEPTH) continue
+      const sub = await listStoragePaths(bucket, path, depth + 1)
+      if (sub === null) return null
+      out.push(...sub)
+    } else {
+      out.push(path)
+    }
+  }
+  return out
+}
+
+/**
+ * QA P1.3 (16/12) : suppression des fichiers marqués par le repli (KYC, avatar, produits, posts,
+ * médias de discussion…). SQL ne fait que marquer (profile_storage_erasure_queue) ; la suppression
+ * est faite ici avec le client Storage service_role, puis la ligne passe à done (ou failed, réessayable).
+ * Renvoie le nombre de préfixes traités sans erreur.
+ */
+export async function eraseQueuedStorage(admin: Admin, target: string): Promise<{ done: number; failed: number }> {
+  const { data: rows, error } = await admin
+    .from("profile_storage_erasure_queue")
+    .select("id, bucket_id, prefix")
+    .eq("user_id", target)
+    .in("status", ["pending", "failed"])
+  if (error || !Array.isArray(rows)) return { done: 0, failed: 0 }
+  let done = 0
+  let failed = 0
+  for (const row of rows as { id: string; bucket_id: string; prefix: string }[]) {
+    // Préfixe = « uuid/ » : jamais la racine d'un bucket.
+    const safe = /^[0-9a-f-]{36}\/$/i.test(row.prefix)
+    const bucket = admin.storage?.from(row.bucket_id)
+    let ok = false
+    if (safe && bucket) {
+      const paths = await listStoragePaths(bucket, row.prefix)
+      if (paths !== null) {
+        ok = true
+        for (let i = 0; i < paths.length; i += 100) {
+          const { error: rmError } = await bucket.remove(paths.slice(i, i + 100))
+          if (rmError) {
+            ok = false
+            break
+          }
+        }
+      }
+    }
+    await admin
+      .from("profile_storage_erasure_queue")
+      .update(ok ? { status: "done", done_at: new Date().toISOString(), last_error: null } : { status: "failed", last_error: safe ? "STORAGE_ERASE_FAILED" : "STORAGE_PREFIX_INVALID" })
+      .eq("id", row.id)
+    if (ok) done++
+    else failed++
+  }
+  return { done, failed }
+}
+
+/**
+ * Repli (avis Juridique 2 et 3) : anonymisation irréversible / limitation de traitement.
+ * SQL : profil, messages, KYC, contact, audits, identité auth (e-mail non réversible, téléphone, mot de
+ * passe invalidé, ban permanent, sessions), fichiers marqués. Puis suppression des fichiers Storage.
+ */
 export async function anonymizeFallback(admin: Admin, target: string, requestId: string): Promise<boolean> {
   const { error } = await admin.rpc("gwa_anonymize_profile_fallback", { p_target: target, p_request: requestId })
-  if (error) console.error("[profile-deletion] repli anonymisation", String(error.code || "").slice(0, 20))
-  return !error
+  if (error) {
+    console.error("[profile-deletion] repli anonymisation", String(error.code || "").slice(0, 20))
+    return false
+  }
+  const storage = await eraseQueuedStorage(admin, target)
+  if (storage.failed > 0) console.error("[profile-deletion] repli : fichiers à réessayer", storage.failed)
+  return true
 }
 
 /**
@@ -336,8 +414,20 @@ export async function executeHardDelete(
     return refuse(409, "LINKED_DATA_PRESENT", `${LINKED_DATA_PRESENT_MESSAGE} (${tables.join(", ")})${anonymized ? " Anonymisation irréversible appliquée." : ""}`, false, { linked: tables, anonymized })
   }
 
+  // 3 ter. QA P1.1 (16/12) : réclamation sous verrou juste avant deleteUser (demande toujours approved,
+  //        non annulée, approbation valide, profil toujours supprimé et suspendu, aucun gel ni litige).
+  //        Le trigger trg_00_purge_recheck refait ce contrôle dans la transaction de deleteUser.
+  const { data: claim, error: claimError } = await admin.rpc("gwa_claim_purge", { p_request: req.id })
+  if (claimError) return fail(503, "PURGE_CLAIM_FAILED", "Vérification finale impossible. Réessayez.")
+  if (claim !== "OK" && claim !== "PROFILE_MISSING") {
+    return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false, { state: String(claim).slice(0, 40) })
+  }
+
   // 4. Compte auth (cascade profil)
   const { error: authError } = await authAdmin.deleteUser(target)
+  if (authError && /PURGE_ABORTED_STATE_CHANGED/.test(String(authError.message || ""))) {
+    return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false)
+  }
   if (authError && !isAuthUserMissing(authError)) {
     return fail(
       502,

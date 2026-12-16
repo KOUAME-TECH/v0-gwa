@@ -32,6 +32,10 @@ const state = {
   audits: [] as Record<string, unknown>[],
   reqInserts: [] as Record<string, unknown>[],
   request: null as null | Record<string, unknown>,
+  claim: "OK" as string,
+  queue: [] as { id: string; bucket_id: string; prefix: string }[],
+  storageObjects: {} as Record<string, string[]>,
+  removed: [] as string[],
 }
 
 function chain(table: string) {
@@ -88,6 +92,7 @@ function chain(table: string) {
     },
     then: (resolve: any) => {
       if (isUpdate) return resolve({ data: [{ id: "req-1" }], error: null, count: 0 })
+      if (table === "profile_storage_erasure_queue") return resolve({ data: state.queue, error: null })
       return resolve({ data: [{ id: "u1" }], error: null, count: 1 })
     },
   }
@@ -105,7 +110,22 @@ const adminClient = {
     if (fn === "gwa_profile_purge_fk_blockers") return { data: state.fkBlockers, error: null }
     if (fn === "gwa_revoke_user_sessions") return { data: 1, error: state.revokeError }
     if (fn === "gwa_restore_profile") return { data: null, error: state.restoreError }
+    if (fn === "gwa_claim_purge") return { data: state.claim, error: null }
     return { data: null, error: null }
+  },
+  storage: {
+    from: (bucket: string) => ({
+      list: async (folder: string) => {
+        state.calls.push(`storage.list:${bucket}/${folder}`)
+        const names = state.storageObjects[`${bucket}/${folder}`] || []
+        return { data: names.map((n) => ({ name: n.replace(/\/$/, ""), id: n.endsWith("/") ? null : `id-${n}` })), error: null }
+      },
+      remove: async (paths: string[]) => {
+        state.calls.push(`storage.remove:${bucket}`)
+        state.removed.push(...paths.map((p) => `${bucket}/${p}`))
+        return { data: [], error: null }
+      },
+    }),
   },
   auth: {
     admin: {
@@ -203,6 +223,10 @@ beforeEach(() => {
   state.graceUntil = "2026-01-01T00:00:00.000Z"
   state.banError = null
   state.deleteUserError = null
+  state.claim = "OK"
+  state.queue = []
+  state.storageObjects = {}
+  state.removed = []
   state.profileStillThere = false
   state.approvedAt = new Date().toISOString()
   state.profileRow = undefined
@@ -568,6 +592,7 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
       "rpc:gwa_profile_deletion_blockers",
       "rpc:gwa_profile_has_accounting",
       "rpc:gwa_profile_purge_fk_blockers",
+      "rpc:gwa_claim_purge",
       "auth.deleteUser",
       "rpc:gwa_mark_deletion_executed",
     ])
@@ -658,6 +683,52 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), attempt_count: 1 }, state.userId)
     expect(r.ok).toBe(true)
     expect(state.calls).toContain("rpc:gwa_mark_deletion_executed")
+  })
+
+  it("QA P1.1 (16/12) : restauration intercalée (demande cancelled) → réclamation sous verrou refusée, deleteUser jamais appelé", async () => {
+    state.claim = "REQUEST_NOT_APPROVED"
+    const r = await run()
+    expect(r).toMatchObject({ ok: false, status: 409, code: "PURGE_STATE_CHANGED", retryable: false })
+    expect(state.calls).toContain("rpc:gwa_claim_purge")
+    expect(state.calls).not.toContain("auth.deleteUser")
+    expect(state.calls).not.toContain("rpc:gwa_mark_deletion_executed")
+  })
+
+  it.each(["PURGE_BLOCKED", "PROFILE_RESTORED", "APPROVAL_EXPIRED"])("QA P1.1 : état %s à la réclamation → purge annulée", async (code) => {
+    state.claim = code
+    expect(await run()).toMatchObject({ ok: false, code: "PURGE_STATE_CHANGED" })
+    expect(state.calls).not.toContain("auth.deleteUser")
+  })
+
+  it("QA P1.1 : changement d'état entre la réclamation et deleteUser (trigger trg_00_purge_recheck) → 409, aucune clôture", async () => {
+    state.deleteUserError = { message: "Database error deleting user: PURGE_ABORTED_STATE_CHANGED REQUEST_NOT_APPROVED", status: 500 }
+    const r = await run()
+    expect(r).toMatchObject({ ok: false, status: 409, code: "PURGE_STATE_CHANGED" })
+    expect(state.calls).not.toContain("rpc:gwa_mark_deletion_executed")
+    expect(state.calls).not.toContain("delete:profiles")
+  })
+
+  it("QA P1.3 (16/12) : repli → RPC d'anonymisation puis suppression des fichiers marqués avec le client Storage", async () => {
+    const T = "66666666-6666-4666-8666-666666666666"
+    state.fkBlockers = ["messages.sender_id"]
+    state.queue = [
+      { id: "q1", bucket_id: "kyc-documents", prefix: `${T}/` },
+      { id: "q2", bucket_id: "chat-media", prefix: `${T}/` },
+      { id: "q3", bucket_id: "avatars", prefix: "/" },
+    ]
+    state.storageObjects = {
+      [`kyc-documents/${T}`]: ["cni.jpg"],
+      [`chat-media/${T}`]: ["conv1/"],
+      [`chat-media/${T}/conv1`]: ["a.jpg", "b.ogg"],
+    }
+    const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), target_user_id: T }, state.userId)
+    expect(r).toMatchObject({ ok: false, code: "LINKED_DATA_PRESENT" })
+    expect(state.calls.indexOf("rpc:gwa_anonymize_profile_fallback")).toBeLessThan(state.calls.indexOf("storage.remove:kyc-documents"))
+    expect(state.removed.sort()).toEqual([`chat-media/${T}/conv1/a.jpg`, `chat-media/${T}/conv1/b.ogg`, `kyc-documents/${T}/cni.jpg`])
+    const queueUpdates = state.updates.filter((u) => u.table === "profile_storage_erasure_queue").map((u) => u.values.status)
+    expect(queueUpdates).toEqual(["done", "done", "failed"]) // préfixe invalide (racine) jamais supprimé
+    expect(state.calls).not.toContain("storage.remove:avatars")
+    expect(state.calls).not.toContain("auth.deleteUser")
   })
 
   it("profil résiduel après suppression auth (sans cascade) → supprimé ensuite", async () => {

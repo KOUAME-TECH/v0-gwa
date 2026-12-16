@@ -249,6 +249,10 @@ export const PROFILE_DELETION_DISABLED_MESSAGE =
   "La suppression des profils n'est pas activée."
 
 /** Données liées par une FK NO ACTION (messages, conversations, avis, commandes sur mesure, litiges…). */
+/** QA P1.1 (16/12) : l'état a changé entre le contrôle et la suppression du compte (restauration, gel, litige, expiration). */
+export const PURGE_STATE_CHANGED_MESSAGE =
+  "Purge annulée : la demande ou le profil a changé (restauration, gel, litige ou approbation expirée). Rien n'a été supprimé."
+
 export const LINKED_DATA_PRESENT_MESSAGE =
   "Purge refusée : des données liées empêchent la suppression du compte (messages, conversations, avis, commandes sur mesure, litiges…). Leur anonymisation n'est pas encore disponible ; le profil reste supprimé logiquement. Ce refus n'est pas réessayable en l'état."
 
