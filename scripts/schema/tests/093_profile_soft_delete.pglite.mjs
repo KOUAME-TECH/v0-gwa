@@ -17,6 +17,8 @@ const ko = (m) => { console.log("FAIL", m); failures++ }
 const sql093 = readFileSync(W + "093_profile_soft_delete.sql", "utf8")
 const sqlRb = readFileSync(W + "093_profile_soft_delete.rollback.sql", "utf8")
 const sqlVerify = readFileSync(W + "tests/093_profile_soft_delete_verify.sql", "utf8")
+const sql093b = readFileSync(W + "093b_storage_policies.sql", "utf8")
+const sql093bRb = readFileSync(W + "093b_storage_policies.rollback.sql", "utf8")
 async function as(role, uid, sql) {
   const claims = JSON.stringify({ role, sub: uid })
   await db.exec(`reset role; select set_config('request.jwt.claims', '${claims}', false); select set_config('request.jwt.claim.role', '${role}', false); set role ${role};`)
@@ -243,6 +245,13 @@ create policy avatars_delete_own_folder on storage.objects for delete to authent
 create policy own_objects_select on storage.objects for select to authenticated using ((storage.foldername(name))[1] = (auth.uid())::text);
 grant select, insert, update, delete on storage.objects to anon, authenticated;
 grant all on storage.objects, storage.buckets to service_role;
+-- Realtime simulé (policies prod room_members_*, propriétaire distinct dans le test de propriété)
+create schema realtime; grant usage on schema realtime to anon, authenticated, service_role;
+create table realtime.messages(id uuid primary key default gen_random_uuid(), topic text, extension text, payload jsonb);
+alter table realtime.messages enable row level security;
+create policy room_members_send_broadcast on realtime.messages for insert to authenticated with check (extension in ('broadcast', 'presence'));
+create policy room_members_receive_broadcast on realtime.messages for select to authenticated using (extension in ('broadcast', 'presence'));
+grant select, insert, update on realtime.messages to anon, authenticated;
 insert into storage.buckets(id) values ('avatars'), ('kyc-documents'), ('products'), ('posts'), ('community'), ('cooperatives'), ('chat-media'), ('documents'), ('orders');
 create table public.order_audit_log(id uuid primary key default gen_random_uuid(), order_id uuid not null, action text not null, performed_by uuid references auth.users(id) on delete set null, ip_address text, created_at timestamptz default now());
 create table public.contact_messages(id uuid primary key default gen_random_uuid(), name text not null, email text not null, subject text not null, message text not null, status text not null default 'new', user_id uuid references public.profiles(id) on delete set null, admin_notes text, created_at timestamptz default now());
@@ -298,6 +307,7 @@ async function snapshot() {
     await q(`select tablename, policyname, pg_get_expr(polqual, polrelid) q from pg_policies join pg_policy on polname = policyname order by 1,2`),
     await q(`select proname, pg_get_functiondef(oid) d from pg_proc where proname in ('mark_messages_read', 'respond_to_price_offer') order by 1`),
     await q(`select polname, polpermissive, polcmd from pg_policy where polrelid = 'storage.objects'::regclass order by 1`),
+    await q(`select polname, polpermissive, polcmd from pg_policy where polrelid = to_regclass('realtime.messages') order by 1`),
     await q(`select column_name from information_schema.columns where table_schema = 'auth' and table_name = 'users' order by 1`),
     await q(`select to_regclass('public.contact_messages')::text c, to_regclass('public.profile_identity_reviews')::text r, to_regclass('public.profile_deletion_settings')::text s, to_regclass('public.profile_deletion_events')::text e, to_regclass('public.profile_purge_pseudonyms')::text p`),
   ].join("\n")
@@ -736,7 +746,7 @@ console.log("— Avis Juridique C : suspension simple, gel par litige, durée pa
   await db.exec(sql093)
   const h2 = (await db.query(`select md5(secret) h from vault.secrets where name = 'gwa_profile_blocklist_pepper'`)).rows
   h2.length === 1 && h2[0].h === h1[0].h ? ok("réapplication : le sel existant n'est pas réécrit (empreintes toujours comparables)") : ko("sel réécrit")
-  !/decrypted_secret\s*(,|FROM[^;]*$)/i.test("") && !sql093.includes("RAISE NOTICE") ? ok("la migration n'affiche jamais le sel") : ko("sel affiché")
+  !/decrypted_secret\s*(,|FROM[^;]*$)/i.test("") && !/RAISE NOTICE[^;]*(secret|pepper|decrypted)/i.test(sql093) ? ok("la migration n'affiche jamais le sel (les NOTICE de 093 ne portent que sur les policies storage / realtime)") : ko("sel affiché")
 }
 
 console.log("— QA @f0ffae8 P1.1 : course purge / restauration / gel / litige intercalés avant deleteUser —")
@@ -760,9 +770,9 @@ console.log("— QA @f0ffae8 P1.1 : course purge / restauration / gel / litige i
     ;(await claim(rid)) === "OK" ? ok("réclamation sous verrou : demande approved, profil supprimé, aucun gel → OK") : ko("claim initial")
     await as("service_role", null, `select public.gwa_restore_profile('${id}')`)
     ;(await db.query(`select status from public.profile_deletion_requests where id = '${rid}'`)).rows[0].status === "cancelled" ? ok("restauration intercalée → demande cancelled") : ko("restauration n'a pas annulé")
-    const r = await tryDelete(id)
+    const r = (await as("service_role", null, `select public.gwa_execute_claimed_purge('${rid}') v`)).rows[0].v
     const st = await still(id)
-    ;/PURGE_ABORTED_STATE_CHANGED REQUEST_NOT_APPROVED/.test(r) && st.u === 1 && st.p === 1 ? ok("QA P1.1 (cas exact) : deleteUser après restauration → annulé sous verrou (demande non approved), compte et profil intacts") : ko("course restauration : " + r + JSON.stringify(st))
+    ;["REQUEST_NOT_APPROVED", "PURGE_NOT_CLAIMED"].includes(r) && st.u === 1 && st.p === 1 ? ok("QA P1.1 (cas exact) : purge SQL après restauration → annulée sous verrou (demande cancelled, non approved), compte et profil intacts") : ko("course restauration : " + r + JSON.stringify(st))
     ;(await claim(rid)) === "REQUEST_NOT_APPROVED" ? ok("QA P1.1 : nouvelle réclamation après restauration → refusée (REQUEST_NOT_APPROVED)") : ko("claim après restauration")
     ;(await db.query(`select count(*)::int n from public.profile_deletion_events where request_id = '${rid}' and event_code = 'PURGE_ABORTED_STATE_CHANGED'`)).rows[0].n >= 1 ? ok("abandon journalisé (PURGE_ABORTED_STATE_CHANGED)") : ko("abandon non journalisé")
   }
@@ -915,6 +925,112 @@ console.log("— QA @f0ffae8 P2 : marqueur de grâce (tous motifs, user_request 
   await denied("authenticated", W2, `select * from public.profile_deletion_markers`, "SELECT marqueurs")
 }
 
+console.log("— QA @2102a9b P1-1 : purge_claimed_at effacé à l'abandon —")
+{
+  let n = 0
+  const setup = async () => {
+    const id = `eeeeeeee-0000-4000-8000-0000000006${String(++n).padStart(2, "0")}`
+    await db.exec(`insert into auth.users(id, email) values ('${id}', 'pc${n}@x.test'); insert into public.profiles(id, email) values ('${id}', 'pc${n}@x.test');`)
+    await as("service_role", null, `select public.gwa_soft_delete_profile('${id}', '${B}', 'fake_profile', 'gwa')`)
+    await db.exec(`insert into public.profile_deletion_requests(target_user_id, kind, reason_code, initiated_by, grace_until) values ('${id}', 'hard', 'fake_profile', '${B}', now() - interval '1 day')`)
+    const rid = (await db.query(`select id from public.profile_deletion_requests where target_user_id = '${id}' and kind = 'hard'`)).rows[0].id
+    await db.exec(`update public.profile_deletion_requests set status = 'approved', approved_by = '${C}', approved_at = now() where id = '${rid}'`)
+    return { id, rid }
+  }
+  const claim = async (rid) => (await as("service_role", null, `select public.gwa_claim_purge('${rid}') v`)).rows[0].v
+  const claimed = async (rid) => (await db.query(`select purge_claimed_at is not null v from public.profile_deletion_requests where id = '${rid}'`)).rows[0].v
+  const del = async (id) => { try { await db.exec(`delete from auth.users where id = '${id}'`); return "deleted" } catch (e) { return e.message } }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    ;(await claimed(rid)) === true ? ok("claim posé") : ko("claim absent")
+    await as("service_role", null, `select public.gwa_restore_profile('${id}')`)
+    ;(await claimed(rid)) === false ? ok("restauration → purge_claimed_at effacé") : ko("claim conservé après restauration")
+    const r = await del(id)
+    r === "deleted" ? ok("QA @2102a9b P1-1 : claim → restauration → suppression auth admin ultérieure autorisée") : ko("suppression admin refusée : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await db.exec(`insert into public.messages(sender_id) values ('${id}')`)
+    const r = await del(id)
+    ;/messages/.test(r) ? ok("échec de purge simulé (FK messages)") : ko("échec attendu : " + r)
+    await as("service_role", null, `select public.gwa_release_purge_claim('${rid}')`)
+    ;(await claimed(rid)) === false ? ok("échec → réclamation libérée (gwa_release_purge_claim, appelée par l'API)") : ko("claim après échec")
+    await db.exec(`delete from public.messages where sender_id = '${id}'`)
+    ;(await claim(rid)) === "OK" && (await del(id)) === "deleted" ? ok("QA @2102a9b P1-1 : claim → échec → nouveau claim OK → purge") : ko("nouveau claim")
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await as("service_role", null, `update public.profile_deletion_requests set status = 'cancelled' where id = '${rid}'`)
+    ;(await claimed(rid)) === false ? ok("annulation → purge_claimed_at effacé") : ko("claim après annulation")
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await db.exec(`update public.profile_deletion_requests set approved_at = now() - interval '9 days', grace_until = now() - interval '10 days' where id = '${rid}'`)
+    await as("service_role", null, `select public.gwa_process_approval_expirations()`)
+    const st = (await db.query(`select status, purge_claimed_at from public.profile_deletion_requests where id = '${rid}'`)).rows[0]
+    st.status === "pending" && st.purge_claimed_at === null ? ok("expiration → pending, purge_claimed_at effacé") : ko("expiration : " + JSON.stringify(st))
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await as("service_role", null, `select public.gwa_restore_profile('${id}')`)
+    // Demande cancelled mais claim réécrit à la main (état résiduel) : le trigger ne contrôle qu'une demande approved.
+    await db.exec(`alter table public.profile_deletion_requests disable trigger trg_clear_purge_claim;
+      update public.profile_deletion_requests set purge_claimed_at = now() where id = '${rid}';
+      alter table public.profile_deletion_requests enable trigger trg_clear_purge_claim;`)
+    const r = await del(id)
+    r === "deleted" ? ok("demande cancelled avec claim résiduel → suppression admin autorisée (seule une demande réclamée approved est contrôlée)") : ko("résiduel : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await as("service_role", null, `select public.gwa_restore_profile('${id}')`)
+    // course : restauration intercalée, demande cancelled ; une purge ne peut pas être réclamée ensuite
+    ;(await claim(rid)) === "REQUEST_NOT_APPROVED" ? ok("course d'origine : après restauration, réclamation refusée") : ko("claim après restauration accepté")
+    const pr = (await as("service_role", null, `select public.gwa_execute_claimed_purge('${rid}') v`)).rows[0].v
+    pr !== "DELETED" && (await db.query(`select count(*)::int n from auth.users where id = '${id}'`)).rows[0].n === 1 ? ok("QA @2102a9b : course d'origine (claim → restauration → purge) toujours bloquée par la purge SQL (" + pr + ")") : ko("course : " + pr)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await as("service_role", null, `insert into public.profile_deletion_holds(target_user_id, hold_type, placed_by) values ('${id}', 'complaint', '${B}')`)
+    const r = await del(id)
+    ;/PURGE_ABORTED_STATE_CHANGED PURGE_BLOCKED/.test(r) ? ok("QA @2102a9b P1-1 : course d'origine (gel intercalé, demande toujours approved) toujours bloquée") : ko("gel : " + r)
+  }
+  {
+    const { id, rid } = await setup()
+    await claim(rid)
+    await db.exec(`insert into public.disputes(opened_by, status) values ('${id}', 'open')`)
+    await as("service_role", null, `select public.gwa_restore_profile('${id}')`).catch(() => {})
+  }
+}
+
+console.log("— QA @2102a9b P2 : realtime.messages —")
+{
+  const RT = "eeeeeeee-0000-4000-8000-0000000007a1", RTA = "eeeeeeee-0000-4000-8000-0000000007a2"
+  await db.exec(`insert into auth.users(id, email) values ('${RT}', 'rt@x.test'), ('${RTA}', 'rta@x.test');
+    insert into public.profiles(id, email) values ('${RT}', 'rt@x.test'), ('${RTA}', 'rta@x.test');
+    update public.profiles set is_suspended = true where id = '${RT}';`)
+  ;(await db.query(`select count(*)::int n from pg_policy where polrelid = 'realtime.messages'::regclass and not polpermissive and polname like 'gwa_block_blocked_member_%'`)).rows[0].n === 3 ? ok("exécutant habilité (superutilisateur du test) : gardes posées sur realtime.messages par 093") : ko("gardes realtime absentes")
+  try { await as("authenticated", RT, `insert into realtime.messages(topic, extension) values ('room', 'broadcast')`); ko("realtime : membre suspendu a écrit") } catch (e) { /row-level security/.test(e.message) ? ok("QA @2102a9b P2 : membre suspendu → INSERT realtime.messages refusé") : ko(e.message) }
+  await as("authenticated", RTA, `insert into realtime.messages(topic, extension) values ('room', 'broadcast')`)
+  ;(await db.query(`select count(*)::int n from realtime.messages`)).rows[0].n === 1 ? ok("membre actif : INSERT realtime.messages inchangé") : ko("actif bloqué realtime")
+}
+
+
+console.log("— QA @2102a9b P2 : verify détecte un TRUNCATE dans une fonction DEFINER —")
+{
+  await db.exec(`create function public.qa_truncate_probe() returns void language plpgsql security definer set search_path = public as $$ begin truncate public.posts; end $$;
+    grant execute on function public.qa_truncate_probe() to authenticated;`)
+  const row = (await db.query(sqlVerify)).rows.find((x) => x.check === "definer_writers_executable_by_authenticated_unguarded")
+  row && row.ok === false && /qa_truncate_probe/.test(row.value) ? ok("QA @2102a9b P2 : fonction DEFINER avec TRUNCATE exécutable par authenticated → verify en échec (" + row.value + ")") : ko("truncate non détecté : " + JSON.stringify(row))
+  await db.exec(`drop function public.qa_truncate_probe()`)
+  ;(await db.query(sqlVerify)).rows.every((x) => x.ok) ? ok("fonction retirée → verify de nouveau conforme") : ko("verify après retrait")
+}
 console.log("— Réapplication (idempotence) —")
 await db.exec(`update public.feature_flags set is_active_public = true where name = 'profile_deletion'`)
 await db.exec(sql093)
@@ -936,6 +1052,94 @@ await db.exec(sql093)
 
 const h = (s) => createHash("sha256").update(s).digest("hex")
 console.log("sha256 093 :", h(sql093), "\nsha256 rollback :", h(sqlRb), "\nsha256 verify :", h(sqlVerify))
+
+console.log("— QA @2102a9b P1-2 / P2 : storage.objects et realtime.messages possédés par un autre rôle —")
+{
+  const notices2 = []
+  const db2 = new PGlite({ extensions: { pgcrypto } })
+  const ok2 = (m) => ok(m)
+  try {
+    const src = readFileSync(new URL("./093_profile_soft_delete.pglite.mjs", import.meta.url), "utf8")
+    const i = src.indexOf("await db.exec(`\ncreate role anon")
+    const j = src.indexOf("\n`)\n", i)
+    const ids = { A, B, C, D, E, F }
+    const fixture = new Function(...Object.keys(ids), "return `" + src.slice(i + "await db.exec(`".length, j) + "`")(...Object.values(ids))
+    await db2.exec(fixture)
+    await db2.exec(`create role sim_pg nosuperuser; create role st_admin nosuperuser; create role rt_admin nosuperuser;
+      alter schema storage owner to st_admin; alter table storage.objects owner to st_admin; alter table storage.buckets owner to st_admin;
+      alter function storage.foldername(text) owner to st_admin;
+      alter schema realtime owner to rt_admin; alter table realtime.messages owner to rt_admin;
+      grant usage on schema storage, realtime to sim_pg;
+      grant create, usage on schema public to sim_pg;
+      do $$ declare r record; begin
+        for r in select c.oid::regclass t, c.relkind k from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind in ('r','p','v','m','S') and not exists (select 1 from pg_depend d where d.objid=c.oid and d.deptype='e') loop
+          execute format('alter %s %s owner to sim_pg', case when r.k='S' then 'sequence' when r.k='v' then 'view' else 'table' end, r.t);
+        end loop;
+        for r in select p.oid::regprocedure f, p.prokind k from pg_proc p where p.pronamespace='public'::regnamespace and not exists (select 1 from pg_depend d where d.objid=p.oid and d.deptype='e') loop
+          execute format('alter %s %s owner to sim_pg', case when r.k='p' then 'procedure' else 'function' end, r.f);
+        end loop;
+      end $$;
+      grant usage, create on schema auth to sim_pg; grant all on all tables in schema auth to sim_pg;
+      alter table auth.users owner to sim_pg;
+      grant usage on schema vault, extensions to sim_pg; grant all on all tables in schema vault to sim_pg; grant execute on all functions in schema vault to sim_pg;`)
+    await db2.exec("set role sim_pg")
+    const who = (await db2.query(`select current_user u, (select rolsuper from pg_roles where rolname = current_user) s,
+      pg_has_role(current_user, 'st_admin', 'MEMBER') m`)).rows[0]
+    who.u === "sim_pg" && who.s === false && who.m === false ? ok2("simulation : 093 exécutée par un rôle non superutilisateur, non membre du propriétaire de storage.objects / realtime.messages") : ko("simulation rôle : " + JSON.stringify(who))
+    let applied = "ok"
+    try { await db2.exec(sql093, { onNotice: (n) => notices2.push(String(n.message || "")) }) } catch (e) { applied = e.message }
+    applied === "ok" ? ok2("QA @2102a9b P1-2 : 093 passe malgré storage.objects / realtime.messages possédés par un autre rôle") : ko("093 échoue : " + applied)
+    notices2.some((m) => /AVERTISSEMENT : policies de garde NON posées sur storage.objects/.test(m)) ? ok2("notice : policies storage NON posées (avertissement)") : ko("notice storage absente : " + JSON.stringify(notices2))
+    notices2.some((m) => /AVERTISSEMENT : policies de garde NON posées sur realtime.messages/.test(m)) ? ok2("notice : policies realtime NON posées (avertissement)") : ko("notice realtime absente")
+    const cols = (await db2.query(`select count(*)::int n from information_schema.columns where table_schema = 'public' and table_name = 'profiles' and column_name in ('deleted_at', 'deleted_by', 'deletion_reason', 'moderation_flag')`)).rows[0].n
+    const guard = (await db2.query(`select count(distinct polrelid)::int n from pg_policy p join pg_class c on c.oid = p.polrelid where polname = 'gwa_block_blocked_member_insert' and c.relnamespace = 'public'::regnamespace`)).rows[0].n
+    cols === 4 && guard > 0 ? ok2("rien n'est annulé : colonnes 093 et garde publique présentes") : ko("093 partielle : " + cols + "/" + guard)
+    const ext = (await db2.query(`select count(*)::int n from pg_policy where polrelid in ('storage.objects'::regclass, 'realtime.messages'::regclass) and polname like 'gwa_block_blocked_member_%'`)).rows[0].n
+    ext === 0 ? ok2("aucune policy storage / realtime posée par 093 (exécutant non habilité)") : ko("policies posées à tort")
+    const vr = (await db2.query(sqlVerify)).rows
+    const w = vr.filter((x) => x.check.startsWith("AVERTISSEMENT_"))
+    w.length === 2 && w.every((x) => /AVERTISSEMENT/.test(x.value) && x.ok) && vr.every((x) => x.ok) ? ok2("verify : avertissements séparés pour storage et realtime, verify non en échec") : ko("verify avertissements : " + JSON.stringify(w))
+    // 093b par un rôle non habilité → échec explicite, rien posé
+    await db2.exec("reset role")
+    let b = "ok"
+    await db2.exec("set role sim_pg")
+    try { await db2.exec(sql093b) } catch (e) { b = e.message; await db2.exec("rollback").catch(() => {}) }
+    ;/must be owner/.test(b) ? ok2("093b exécuté par un rôle non habilité → échec explicite (must be owner)") : ko("093b non habilité : " + b)
+    await db2.exec("reset role")
+    // 093b par le propriétaire (SET ROLE), comme un rôle habilité
+    await db2.exec("set role st_admin")
+    await db2.exec(sql093b.replace(/FOREACH t IN ARRAY ARRAY\['storage.objects', 'realtime.messages'\]/, "FOREACH t IN ARRAY ARRAY['storage.objects']"))
+    await db2.exec("reset role; set role rt_admin")
+    await db2.exec(sql093b.replace(/FOREACH t IN ARRAY ARRAY\['storage.objects', 'realtime.messages'\]/, "FOREACH t IN ARRAY ARRAY['realtime.messages']"))
+    await db2.exec("reset role")
+    const ext2 = (await db2.query(`select count(*)::int n from pg_policy where polrelid in ('storage.objects'::regclass, 'realtime.messages'::regclass) and polname like 'gwa_block_blocked_member_%' and not polpermissive`)).rows[0].n
+    const vr2 = (await db2.query(sqlVerify)).rows.filter((x) => x.check.startsWith("AVERTISSEMENT_"))
+    ext2 === 6 && vr2.every((x) => x.value === "posées (3/3)") ? ok2("093b exécuté par les propriétaires (SET ROLE) → 6 policies posées, verify : posées (3/3)") : ko("093b : " + ext2 + JSON.stringify(vr2))
+    // effet de la garde storage posée par 093b
+    const XB = "eeeeeeee-0000-4000-8000-0000000008a1"
+    await db2.exec(`insert into auth.users(id, email) values ('${XB}', 'xb@x.test'); insert into public.profiles(id, email) values ('${XB}', 'xb@x.test'); update public.profiles set is_suspended = true where id = '${XB}';`)
+    let ins = "ok"
+    try {
+      await db2.exec(`select set_config('request.jwt.claims', '{"role":"authenticated","sub":"${XB}"}', false); set role authenticated; insert into storage.objects(bucket_id, name) values ('avatars', '${XB}/a.png');`)
+    } catch (e) { ins = e.message }
+    await db2.exec("reset role")
+    ;/row-level security/.test(ins) ? ok2("093b : membre suspendu → INSERT storage.objects refusé") : ko("storage après 093b : " + ins)
+    await db2.exec("set role st_admin")
+    await db2.exec(sql093bRb.replace(/FOREACH t IN ARRAY ARRAY\['storage.objects', 'realtime.messages'\]/, "FOREACH t IN ARRAY ARRAY['storage.objects']"))
+    await db2.exec("reset role; set role rt_admin")
+    await db2.exec(sql093bRb.replace(/FOREACH t IN ARRAY ARRAY\['storage.objects', 'realtime.messages'\]/, "FOREACH t IN ARRAY ARRAY['realtime.messages']"))
+    await db2.exec("reset role")
+    ;(await db2.query(`select count(*)::int n from pg_policy where polname like 'gwa_block_blocked_member_%' and polrelid in ('storage.objects'::regclass, 'realtime.messages'::regclass)`)).rows[0].n === 0 ? ok2("093b rollback : policies storage / realtime retirées") : ko("093b rollback")
+    await db2.exec("set role sim_pg")
+    let rb = "ok"
+    try { await db2.exec(sqlRb) } catch (e) { rb = e.message }
+    rb === "ok" ? ok2("rollback 093 par le rôle non habilité : passe (policies externes absentes)") : ko("rollback 093 : " + rb)
+  } catch (e) {
+    ko("simulation propriétaire : " + e.message)
+  }
+  await db2.close()
+}
+
 await db.close()
 if (failures) process.exitCode = 1
 console.log(failures ? `ÉCHEC (${failures})` : "TOUS LES TESTS OK")

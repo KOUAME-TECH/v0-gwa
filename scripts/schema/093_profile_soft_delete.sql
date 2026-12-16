@@ -1592,7 +1592,7 @@ DECLARE
   v_code text;
 BEGIN
   SELECT id INTO v_req FROM public.profile_deletion_requests
-  WHERE target_user_id = OLD.id AND kind = 'hard' AND purge_claimed_at IS NOT NULL
+  WHERE target_user_id = OLD.id AND kind = 'hard' AND purge_claimed_at IS NOT NULL AND status = 'approved'
   ORDER BY purge_claimed_at DESC LIMIT 1;
   IF v_req IS NULL THEN
     RETURN OLD;
@@ -1753,23 +1753,140 @@ $fn$;
 END
 $definer$;
 
--- 12c. P1.2 — storage.objects : garde RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated
---      (compte supprimé, suspendu ou en revue d'identité). La lecture n'est pas touchée.
-DO $storage$
+-- 12a bis. QA @2102a9b P1-1 : purge_claimed_at est effacé dès que la demande n'est plus une purge
+--      approuvée active (restauration → cancelled, annulation / rejet, expiration → pending, clôture →
+--      executed), et par l'API après un échec de deleteUser (gwa_release_purge_claim). Le trigger
+--      trg_00_purge_recheck ne contrôle qu'une demande réclamée ENCORE approved : une suppression auth
+--      admin ultérieure d'un compte restauré n'est plus refusée. La course d'origine reste bloquée :
+--      une restauration ou une annulation intercalée passe la demande à cancelled, donc la
+--      revérification sous verrou (demande toujours approved) échoue.
+CREATE OR REPLACE FUNCTION public.gwa_clear_purge_claim()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
 BEGIN
-  IF to_regclass('storage.objects') IS NOT NULL THEN
-    DROP POLICY IF EXISTS gwa_block_blocked_member_insert ON storage.objects;
-    CREATE POLICY gwa_block_blocked_member_insert ON storage.objects AS RESTRICTIVE FOR INSERT TO authenticated
-      WITH CHECK (NOT public.gwa_current_member_blocked());
-    DROP POLICY IF EXISTS gwa_block_blocked_member_update ON storage.objects;
-    CREATE POLICY gwa_block_blocked_member_update ON storage.objects AS RESTRICTIVE FOR UPDATE TO authenticated
-      USING (NOT public.gwa_current_member_blocked()) WITH CHECK (NOT public.gwa_current_member_blocked());
-    DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON storage.objects;
-    CREATE POLICY gwa_block_blocked_member_delete ON storage.objects AS RESTRICTIVE FOR DELETE TO authenticated
-      USING (NOT public.gwa_current_member_blocked());
+  IF NEW.purge_claimed_at IS NOT NULL AND (NEW.status <> 'approved' OR NEW.kind <> 'hard') THEN
+    NEW.purge_claimed_at := NULL;
   END IF;
+  RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_clear_purge_claim() FROM PUBLIC, anon, authenticated;
+DROP TRIGGER IF EXISTS trg_clear_purge_claim ON public.profile_deletion_requests;
+CREATE TRIGGER trg_clear_purge_claim
+  BEFORE INSERT OR UPDATE ON public.profile_deletion_requests
+  FOR EACH ROW EXECUTE FUNCTION public.gwa_clear_purge_claim();
+-- Demandes déjà réclamées puis abandonnées avant cette révision.
+UPDATE public.profile_deletion_requests SET purge_claimed_at = NULL
+WHERE purge_claimed_at IS NOT NULL AND status <> 'approved';
+
+CREATE OR REPLACE FUNCTION public.gwa_release_purge_claim(p_request uuid)
+RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  UPDATE public.profile_deletion_requests SET purge_claimed_at = NULL WHERE id = p_request AND purge_claimed_at IS NOT NULL;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_release_purge_claim(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_release_purge_claim(uuid) TO service_role;
+
+-- Purge réclamée exécutée EN SQL (QA @2102a9b) : GoTrue deleteUser est un appel HTTP séparé, sans
+-- état de session ; si la restauration efface la réclamation, le trigger ne peut plus distinguer la
+-- suppression de la purge en course d'une suppression admin ultérieure. Cette fonction verrouille la
+-- demande puis le profil, revérifie que la demande est toujours approved (non cancelled), réclamée,
+-- et que profil, gels et litiges n'ont pas changé, puis supprime le compte auth dans la MÊME
+-- transaction. Retour : DELETED, ALREADY_DELETED, ou le code de refus (rien n'est supprimé).
+CREATE OR REPLACE FUNCTION public.gwa_execute_claimed_purge(p_request uuid)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_target uuid;
+  v_claimed timestamptz;
+  v_code text;
+BEGIN
+  SELECT target_user_id, purge_claimed_at INTO v_target, v_claimed
+  FROM public.profile_deletion_requests WHERE id = p_request FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN 'REQUEST_MISMATCH';
+  END IF;
+  IF v_target IS NULL THEN
+    RETURN 'ALREADY_DELETED';
+  END IF;
+  IF v_claimed IS NULL THEN
+    RETURN 'PURGE_NOT_CLAIMED';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM auth.users WHERE id = v_target) THEN
+    RETURN 'ALREADY_DELETED';
+  END IF;
+  v_code := public.gwa_purge_recheck(v_target, p_request);
+  IF v_code <> 'OK' THEN
+    UPDATE public.profile_deletion_requests SET purge_claimed_at = NULL WHERE id = p_request;
+    INSERT INTO public.profile_deletion_events (request_id, event_code) VALUES (p_request, 'PURGE_ABORTED_STATE_CHANGED');
+    RETURN v_code;
+  END IF;
+  DELETE FROM auth.users WHERE id = v_target;
+  RETURN 'DELETED';
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gwa_execute_claimed_purge(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_execute_claimed_purge(uuid) TO service_role;
+
+-- 12c. P1.2 — storage.objects (propriétaire prod : supabase_storage_admin) et P2 realtime.messages
+--      (propriétaire prod : supabase_realtime_admin). Catalogue prod, lecture seule, 16/12 : postgres
+--      n'est membre d'aucun des deux (ni ADMIN ni SET), et CREATE POLICY exige d'être propriétaire.
+--      Les policies ne sont posées ici QUE si l'exécutant est propriétaire ou membre du rôle
+--      propriétaire (pg_has_role … 'USAGE') ; sinon RAISE NOTICE, sans faire échouer 093.
+--      Elles sont alors posées par le script séparé 093b_storage_policies.sql, exécuté par un rôle
+--      habilité (voir la note de conception §5 ter). Le verify les signale en AVERTISSEMENT si absentes.
+--      Gardes RESTRICTIVE INSERT / UPDATE / DELETE pour authenticated (compte supprimé, suspendu ou en
+--      revue d'identité). La lecture n'est pas touchée.
+CREATE OR REPLACE FUNCTION public.gwa_can_manage_policies(p_table regclass)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = public, pg_temp
+AS $$
+  SELECT COALESCE((
+    SELECT pg_get_userbyid(c.relowner) = current_user
+        OR pg_has_role(current_user, c.relowner, 'USAGE')
+        OR COALESCE((SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = current_user), false)
+    FROM pg_class c WHERE c.oid = p_table), false);
+$$;
+REVOKE ALL ON FUNCTION public.gwa_can_manage_policies(regclass) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gwa_can_manage_policies(regclass) TO service_role;
+
+DO $ext$
+DECLARE
+  t text;
+  v_owner text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['storage.objects', 'realtime.messages'] LOOP
+    IF to_regclass(t) IS NULL THEN
+      CONTINUE;
+    END IF;
+    SELECT pg_get_userbyid(c.relowner) INTO v_owner FROM pg_class c WHERE c.oid = to_regclass(t);
+    IF NOT public.gwa_can_manage_policies(to_regclass(t)) THEN
+      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (propriétaire %), % n''en est ni propriétaire ni membre — exécuter scripts/schema/093b_storage_policies.sql avec un rôle habilité', t, v_owner, current_user;
+      CONTINUE;
+    END IF;
+    BEGIN
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_insert ON %s', t);
+      EXECUTE format('CREATE POLICY gwa_block_blocked_member_insert ON %s AS RESTRICTIVE FOR INSERT TO authenticated WITH CHECK (NOT public.gwa_current_member_blocked())', t);
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_update ON %s', t);
+      EXECUTE format('CREATE POLICY gwa_block_blocked_member_update ON %s AS RESTRICTIVE FOR UPDATE TO authenticated USING (NOT public.gwa_current_member_blocked()) WITH CHECK (NOT public.gwa_current_member_blocked())', t);
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON %s', t);
+      EXECUTE format('CREATE POLICY gwa_block_blocked_member_delete ON %s AS RESTRICTIVE FOR DELETE TO authenticated USING (NOT public.gwa_current_member_blocked())', t);
+    EXCEPTION WHEN insufficient_privilege THEN
+      RAISE NOTICE '093 AVERTISSEMENT : policies de garde NON posées sur % (droit insuffisant : %) — exécuter scripts/schema/093b_storage_policies.sql avec un rôle habilité', t, SQLERRM;
+    END;
+  END LOOP;
 END
-$storage$;
+$ext$;
 
 -- 6. Drapeau, créé ÉTEINT. Jamais réactivé par une réapplication.
 INSERT INTO public.feature_flags (name, is_active_public, is_active_beta, description)

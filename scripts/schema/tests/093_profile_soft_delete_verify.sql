@@ -187,21 +187,44 @@ SELECT 'definer_writers_executable_by_authenticated_unguarded',
           WHERE p.pronamespace IN ('public'::regnamespace, coalesce(to_regnamespace('private'), 'public'::regnamespace))
             AND p.prosecdef AND p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype
             AND has_function_privilege('authenticated', p.oid, 'EXECUTE')
-            AND p.prosrc ~* '\m(insert|update|delete)\M'
+            AND p.prosrc ~* '\m(insert|update|delete|truncate)\M'
             AND p.prosrc NOT LIKE '%gwa_current_member_blocked%'), 'none'),
        NOT EXISTS (SELECT 1 FROM pg_proc p
           WHERE p.pronamespace IN ('public'::regnamespace, coalesce(to_regnamespace('private'), 'public'::regnamespace))
             AND p.prosecdef AND p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype
             AND has_function_privilege('authenticated', p.oid, 'EXECUTE')
-            AND p.prosrc ~* '\m(insert|update|delete)\M'
+            AND p.prosrc ~* '\m(insert|update|delete|truncate)\M'
             AND p.prosrc NOT LIKE '%gwa_current_member_blocked%')
 UNION ALL
-SELECT 'storage_objects_write_guard',
-       CASE WHEN to_regclass('storage.objects') IS NULL THEN 'absent'
-            ELSE (SELECT count(*)::text FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
-                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete')) END,
-       to_regclass('storage.objects') IS NULL OR (SELECT count(*) = 3 FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
-                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))
+-- AVERTISSEMENT séparé (ok toujours vrai) : policies storage / realtime absentes = à poser avec 093b
+-- par un rôle habilité. Ne fait pas échouer le verify.
+SELECT 'AVERTISSEMENT_storage_objects_write_guard',
+       CASE WHEN to_regclass('storage.objects') IS NULL THEN 'table absente'
+            WHEN (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete')) = 3
+              THEN 'posées (3/3)'
+            ELSE 'AVERTISSEMENT : ' || (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('storage.objects') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))::text
+                 || '/3 policies — exécuter 093b_storage_policies.sql avec un rôle habilité' END,
+       true
+UNION ALL
+SELECT 'AVERTISSEMENT_realtime_messages_write_guard',
+       CASE WHEN to_regclass('realtime.messages') IS NULL THEN 'table absente'
+            WHEN (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('realtime.messages') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete')) = 3
+              THEN 'posées (3/3)'
+            ELSE 'AVERTISSEMENT : ' || (SELECT count(*) FROM pg_policy WHERE polrelid = to_regclass('realtime.messages') AND NOT polpermissive
+                    AND polname IN ('gwa_block_blocked_member_insert', 'gwa_block_blocked_member_update', 'gwa_block_blocked_member_delete'))::text
+                 || '/3 policies — exécuter 093b_storage_policies.sql avec un rôle habilité' END,
+       true
+UNION ALL
+SELECT 'purge_claim_cleanup',
+       (SELECT count(*)::text FROM pg_trigger WHERE tgrelid = to_regclass('public.profile_deletion_requests') AND tgname = 'trg_clear_purge_claim' AND NOT tgisinternal)
+         || '/' || (SELECT count(*)::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'gwa_release_purge_claim'
+                      AND has_function_privilege('service_role', oid, 'EXECUTE') AND NOT has_function_privilege('authenticated', oid, 'EXECUTE')),
+       (SELECT count(*) = 1 FROM pg_trigger WHERE tgrelid = to_regclass('public.profile_deletion_requests') AND tgname = 'trg_clear_purge_claim' AND NOT tgisinternal)
+         AND (SELECT count(*) = 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'gwa_release_purge_claim'
+                      AND has_function_privilege('service_role', oid, 'EXECUTE') AND NOT has_function_privilege('authenticated', oid, 'EXECUTE'))
 UNION ALL
 SELECT 'storage_erasure_queue_no_member_privileges',
        coalesce((SELECT relrowsecurity::text FROM pg_class WHERE oid = to_regclass('public.profile_storage_erasure_queue')), 'absent'),

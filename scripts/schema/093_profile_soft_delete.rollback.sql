@@ -17,15 +17,29 @@ DROP FUNCTION IF EXISTS public.gwa_pseudonyms_purge_expired();
 DROP FUNCTION IF EXISTS public.gwa_pseudonym_retention_years();
 DROP TABLE IF EXISTS public.profile_storage_erasure_queue;
 DROP TABLE IF EXISTS public.profile_deletion_markers;
-DO $storage$
+-- Policies storage.objects / realtime.messages : retirées seulement si l'exécutant en a le droit,
+-- sinon NOTICE (les retirer alors avec 093b_storage_policies.rollback.sql, rôle habilité).
+DO $ext$
+DECLARE t text;
 BEGIN
-  IF to_regclass('storage.objects') IS NOT NULL THEN
-    DROP POLICY IF EXISTS gwa_block_blocked_member_insert ON storage.objects;
-    DROP POLICY IF EXISTS gwa_block_blocked_member_update ON storage.objects;
-    DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON storage.objects;
-  END IF;
+  FOREACH t IN ARRAY ARRAY['storage.objects', 'realtime.messages'] LOOP
+    IF to_regclass(t) IS NULL THEN CONTINUE; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = to_regclass(t) AND polname LIKE 'gwa_block_blocked_member_%') THEN CONTINUE; END IF;
+    BEGIN
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_insert ON %s', t);
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_update ON %s', t);
+      EXECUTE format('DROP POLICY IF EXISTS gwa_block_blocked_member_delete ON %s', t);
+    EXCEPTION WHEN insufficient_privilege THEN
+      RAISE NOTICE '093 ROLLBACK AVERTISSEMENT : policies de garde laissées sur % (droit insuffisant) — exécuter 093b_storage_policies.rollback.sql avec un rôle habilité', t;
+    END;
+  END LOOP;
 END
-$storage$;
+$ext$;
+DROP FUNCTION IF EXISTS public.gwa_can_manage_policies(regclass);
+DROP TRIGGER IF EXISTS trg_clear_purge_claim ON public.profile_deletion_requests;
+DROP FUNCTION IF EXISTS public.gwa_clear_purge_claim();
+DROP FUNCTION IF EXISTS public.gwa_release_purge_claim(uuid);
+DROP FUNCTION IF EXISTS public.gwa_execute_claimed_purge(uuid);
 -- Définitions prod (lecture catalogue du 16/12, identiques à 078) restaurées à l'identique.
 DO $definer$
 BEGIN
