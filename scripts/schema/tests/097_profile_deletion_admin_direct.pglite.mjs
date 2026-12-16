@@ -412,7 +412,7 @@ const ALL = "avatars,chat-media,community,cooperatives,documents,kyc-documents,o
   const { id, rid } = await setup("pending")
   await db.exec("delete from auth.users where id = '" + id + "'")
   const q = await req(rid)
-  q.status === "pending" && (await queue(id)).n === 0 && (await ev(rid, "AUTH_USER_DELETED_OUTSIDE_PURGE")) === 0 ? ok("demande pending (jamais approuvée) : inchangée, hors périmètre du P2") : ko("pending : " + JSON.stringify(q))
+  q.status === "cancelled" && q.target_user_id === null && (await queue(id)).n === 9 && (await ev(rid, "AUTH_USER_DELETED_OUTSIDE_PURGE")) === 1 ? ok("demande pending (jamais approuvée) + suppression admin → cancelled, cible NULL, 9 préfixes en file, audit") : ko("pending : " + JSON.stringify(q))
 }
 {
   const id = "eeeeeeee-0000-4000-8000-00000000afff"
@@ -459,6 +459,44 @@ console.log("— Non-régression : purge normale —")
   /PURGE_ABORTED_STATE_CHANGED/.test(d) && !(await gone(id)) && (await req(rid)).status === "approved" && (await queue(id)).n === 0 ? ok("gel intercalé : DELETE refusé, demande approved conservée, rien en file") : ko("gel : " + d)
 }
 await denied("authenticated", A, "select public.gwa_profile_deletion_on_auth_delete()", "EXECUTE gwa_profile_deletion_on_auth_delete")
+
+console.log("— QA @cfa2608 : marqueur infalsifiable (table privée) —")
+{
+  const priv = async (role) => (await one("select has_table_privilege('" + role + "', 'public.gwa_purge_in_progress', 'SELECT, INSERT, UPDATE, DELETE') v")).v
+  !(await priv("anon")) && !(await priv("authenticated")) && !(await priv("service_role")) ? ok("gwa_purge_in_progress : aucun droit SELECT/INSERT/UPDATE/DELETE pour anon, authenticated, service_role") : ko("droits table privée")
+  for (const role of ["anon", "authenticated"]) {
+    await denied(role, A, "insert into public.gwa_purge_in_progress(txid, request_id) values (txid_current(), gen_random_uuid())", "INSERT gwa_purge_in_progress")
+    await denied(role, A, "select * from public.gwa_purge_in_progress", "SELECT gwa_purge_in_progress")
+  }
+  // client qui pose l'ancien marqueur GUC (transaction puis session) : le trigger agit quand même
+  {
+    const { id, rid } = await setup()
+    await db.exec("begin")
+    await as("authenticated", A, "select set_config('gwa.purge_request', '" + rid + "', true)")
+    await as("authenticated", A, "select set_config('gwa.purge_request', '" + rid + "', false)")
+    await db.exec("delete from auth.users where id = '" + id + "'")
+    await db.exec("commit")
+    await db.exec("select set_config('gwa.purge_request', '', false)")
+    const q = await req(rid)
+    q.status === "executed" && (await queue(id)).n === 9 ? ok("authenticated pose gwa.purge_request (local et session) → suppression admin toujours traitée : executed, 9 préfixes") : ko("GUC falsifié : " + JSON.stringify(q))
+  }
+  {
+    const { id, rid } = await setup()
+    await as("anon", null, "select set_config('gwa.purge_request', '" + rid + "', false)")
+    await db.exec("delete from auth.users where id = '" + id + "'")
+    await db.exec("select set_config('gwa.purge_request', '', false)")
+    ;(await req(rid)).status === "executed" ? ok("anon pose gwa.purge_request (session) → sans effet sur le trigger") : ko("GUC anon")
+  }
+  // ligne résiduelle d'une autre transaction (même demande) : ignorée
+  {
+    const { id, rid } = await setup()
+    await db.exec("insert into public.gwa_purge_in_progress(txid, request_id) values (1, '" + rid + "')")
+    await db.exec("delete from auth.users where id = '" + id + "'")
+    ;(await req(rid)).status === "executed" && (await queue(id)).n === 9 ? ok("ligne privée d'une autre transaction → ignorée, suppression admin traitée") : ko("ligne résiduelle")
+    await db.exec("delete from public.gwa_purge_in_progress")
+  }
+  ;(await one("select count(*)::int n from public.gwa_purge_in_progress")).n === 0 ? ok("table privée vide après les purges normales (ligne retirée dans la transaction)") : ko("table privée non vide")
+}
 
 console.log("— Rollbacks 097 —")
 {

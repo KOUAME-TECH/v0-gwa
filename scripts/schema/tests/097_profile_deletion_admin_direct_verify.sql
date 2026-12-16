@@ -1,6 +1,6 @@
 -- Vérification 097 — LECTURE SEULE (catalogues uniquement, aucune donnée personnelle).
 -- Attendus après application de 097 (093 appliquée) : chaque ligne a ok = true.
--- Après rollback de 097 : trigger = false, function = false, purge_marker = false, event_code_097 = false
+-- Après rollback de 097 : trigger = false, function = false, purge_table_private_* = false, event_code_097 = false
 -- (event_code_097 peut rester true si des événements 097 existent : voir rollback).
 SELECT 'trigger_outside_purge' AS check,
        (count(*) = 1)::text AS value,
@@ -26,10 +26,26 @@ SELECT 'function_outside_purge_no_public_execute',
        coalesce((SELECT NOT has_function_privilege('anon', p.oid, 'EXECUTE') AND NOT has_function_privilege('authenticated', p.oid, 'EXECUTE')
                    FROM pg_proc p WHERE p.oid = to_regprocedure('public.gwa_profile_deletion_on_auth_delete()')), false)
 UNION ALL
-SELECT 'purge_marker_in_execute_claimed_purge',
-       coalesce((SELECT (position('gwa.purge_request' IN pg_get_functiondef(p.oid)) > 0)::text
+SELECT 'purge_table_private_rls_no_policy',
+       coalesce((SELECT (c.relrowsecurity AND NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = c.oid))::text
+                   FROM pg_class c WHERE c.oid = to_regclass('public.gwa_purge_in_progress')), 'absent'),
+       coalesce((SELECT c.relrowsecurity AND NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = c.oid)
+                   FROM pg_class c WHERE c.oid = to_regclass('public.gwa_purge_in_progress')), false)
+UNION ALL
+SELECT 'purge_table_no_client_privilege',
+       coalesce((SELECT (NOT has_table_privilege('anon', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                     AND NOT has_table_privilege('authenticated', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                     AND NOT has_table_privilege('service_role', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'))::text
+                   FROM pg_class c WHERE c.oid = to_regclass('public.gwa_purge_in_progress')), 'absent'),
+       coalesce((SELECT NOT has_table_privilege('anon', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                     AND NOT has_table_privilege('authenticated', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                     AND NOT has_table_privilege('service_role', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                   FROM pg_class c WHERE c.oid = to_regclass('public.gwa_purge_in_progress')), false)
+UNION ALL
+SELECT 'purge_table_used_by_execute_claimed_purge',
+       coalesce((SELECT (position('gwa_purge_in_progress' IN pg_get_functiondef(p.oid)) > 0 AND position('gwa.purge_request' IN pg_get_functiondef(p.oid)) = 0)::text
                    FROM pg_proc p WHERE p.oid = to_regprocedure('public.gwa_execute_claimed_purge(uuid)')), 'absent'),
-       coalesce((SELECT position('gwa.purge_request' IN pg_get_functiondef(p.oid)) > 0
+       coalesce((SELECT position('gwa_purge_in_progress' IN pg_get_functiondef(p.oid)) > 0 AND position('gwa.purge_request' IN pg_get_functiondef(p.oid)) = 0
                    FROM pg_proc p WHERE p.oid = to_regprocedure('public.gwa_execute_claimed_purge(uuid)')), false)
 UNION ALL
 SELECT 'execute_claimed_purge_service_role_only',

@@ -1,5 +1,5 @@
 -- Rollback 097 : retour exact à l'état 093 (fonction gwa_execute_claimed_purge de 093, contrainte
--- d'événements de 093, trigger et fonction 097 retirés).
+-- d'événements de 093, trigger, fonction et table privée 097 retirés).
 -- À exécuter AVANT le rollback de 093.
 -- Les demandes déjà clôturées par 097 restent « executed » (état réel : compte supprimé).
 -- Si des événements AUTH_USER_DELETED_OUTSIDE_PURGE existent, la contrainte de 093 ne peut pas être
@@ -8,8 +8,9 @@ BEGIN;
 
 DROP TRIGGER IF EXISTS trg_profile_deletion_outside_purge ON auth.users;
 DROP FUNCTION IF EXISTS public.gwa_profile_deletion_on_auth_delete();
+DROP TABLE IF EXISTS public.gwa_purge_in_progress;
 
--- gwa_execute_claimed_purge : définition 093 (sans marqueur de transaction).
+-- gwa_execute_claimed_purge : définition 093 (sans table privée).
 CREATE OR REPLACE FUNCTION public.gwa_execute_claimed_purge(p_request uuid)
 RETURNS text
 LANGUAGE plpgsql
