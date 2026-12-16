@@ -81,6 +81,7 @@ const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   "Yelly Ops": Sparkles,
   Statistiques: TrendingUp,
   Parametres: Settings,
+  Configuration: Settings,
   Fonctionnalités: ToggleLeft,
 }
 
