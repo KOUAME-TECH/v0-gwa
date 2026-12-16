@@ -22,7 +22,8 @@ describe("097 — suppression admin directe d'un compte en attente de purge", ()
   })
 
   it("demande approved → executed, cible effacée, 9 préfixes Storage en file, audit sans PII", () => {
-    expect(sql).toMatch(/kind = 'hard' AND status = 'approved'/)
+    expect(sql).toMatch(/kind = 'hard' AND status IN \('approved', 'pending'\)/)
+    expect(sql).toMatch(/SET status = 'cancelled'/)
     expect(sql).toMatch(/SET status = 'executed'/)
     expect(sql).toMatch(/target_user_id = NULL/)
     for (const b of ["kyc-documents", "avatars", "products", "posts", "community", "cooperatives", "chat-media", "documents", "orders"]) {
@@ -32,13 +33,19 @@ describe("097 — suppression admin directe d'un compte en attente de purge", ()
     expect(sql).toMatch(/INSERT INTO public\.profile_deletion_events \(request_id, pseudo_id, event_code\)\s+VALUES \(r\.id, r\.pseudo_id, 'AUTH_USER_DELETED_OUTSIDE_PURGE'\)/)
   })
 
-  it("la purge normale est distinguée par un marqueur de transaction ; le reste de gwa_execute_claimed_purge est celui de 093", () => {
-    expect(sql).toContain("set_config('gwa.purge_request', p_request::text, true)")
-    expect(sql).toContain("CONTINUE WHEN v_marker IS NOT NULL AND v_marker = r.id::text")
+  it("la purge normale est distinguée par une table privée liée à txid_current() ; le reste de gwa_execute_claimed_purge est celui de 093", () => {
+    expect(sql).not.toContain("gwa.purge_request', p_request")
+    expect(sql).not.toContain("current_setting('gwa.purge_request'")
+    expect(sql).toContain("INSERT INTO public.gwa_purge_in_progress (txid, request_id) VALUES (txid_current(), p_request)")
+    expect(sql).toContain("DELETE FROM public.gwa_purge_in_progress WHERE txid = txid_current() AND request_id = p_request")
+    expect(sql).toContain("WHERE m.txid = txid_current() AND m.request_id = r.id")
+    expect(sql).toMatch(/REVOKE ALL ON TABLE public\.gwa_purge_in_progress FROM PUBLIC, anon, authenticated, service_role/)
+    expect(sql).toMatch(/ALTER TABLE public\.gwa_purge_in_progress ENABLE ROW LEVEL SECURITY/)
+    expect(rb).toContain("DROP TABLE IF EXISTS public.gwa_purge_in_progress;")
     const strip = (s: string) => {
       const i = s.indexOf("CREATE OR REPLACE FUNCTION public.gwa_execute_claimed_purge")
       const j = s.indexOf("\n$$;", i)
-      return s.slice(i, j).split("\n").filter((l) => !/097|gwa\.purge_request/.test(l)).join("\n")
+      return s.slice(i, j).split("\n").filter((l) => !/097|gwa_purge_in_progress|^\s*ON CONFLICT DO NOTHING;$/.test(l)).join("\n")
     }
     expect(strip(sql)).toBe(strip(sql093))
     expect(strip(rb)).toBe(strip(sql093))
