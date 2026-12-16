@@ -3,6 +3,8 @@ import { requireAdminSection } from "@/lib/auth/require-admin"
 import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { validateManualPayoutUpdate } from "@/lib/wallet/manual-payout-admin"
+import { fetchFeatureFlag } from "@/lib/feature-flags/core"
+import { FOUR_EYES_PAYOUTS_FLAG, createChangeRequest } from "@/lib/admin/four-eyes"
 
 type Context = { params: Promise<{ id: string }> }
 
@@ -56,6 +58,21 @@ export async function PATCH(request: NextRequest, context: Context) {
     }
     if (status === "failed" && !notes) {
       return NextResponse.json({ error: "Indiquez le motif de l’échec" }, { status: 400 })
+    }
+
+    // D4 (#105) : avec four_eyes_payouts, le passage à « payé » devient une demande qu'une AUTRE
+    // personne (super_admin | finance_admin, ≠ processing_by) approuve ; l'approbation appelle la même
+    // RPC avec l'approbateur comme acteur. Drapeau éteint (défaut) : flux historique inchangé.
+    if (status === "paid" && (await fetchFeatureFlag(FOUR_EYES_PAYOUTS_FLAG))) {
+      const created = await createChangeRequest(gate.admin, {
+        kind: "payout_mark_paid",
+        target_id: id,
+        payload: { payout_reference: reference, notes: notes || null },
+        reason: notes && notes.length >= 3 ? notes.slice(0, 500) : "Versement effectué, référence " + reference.slice(0, 128),
+        requested_by: gate.user.id,
+      })
+      if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status })
+      return NextResponse.json({ pending: true, change_request_id: created.id }, { status: 202 })
     }
 
     // The RPC rechecks this transition under a row lock and remains authoritative during races.
