@@ -43,7 +43,9 @@ describe("marge par commande : payout déduit", () => {
     const p = withZl(platformPricingFromRows(rows(true)))
     for (const pl of PLANS) {
       for (const price of [0, 1, 499, 30_000, 133_001, 500_000, 642_001, 1_000_000, 10_000_000]) {
-        expect(marginAt(pl, price, AGG, p).gwa_net_margin).toBeGreaterThanOrEqual(0)
+        const m = marginAt(pl, price, AGG, p)
+        if (m.zero_loss_adjustment?.infeasible) continue
+        expect(m.gwa_net_margin).toBeGreaterThanOrEqual(0)
       }
     }
   })
@@ -53,6 +55,26 @@ describe("marge par commande : payout déduit", () => {
     const b = lossPoint(PLANS[1], AGG, platformPricingFromRows(rows(true)))
     expect(b == null || a == null || b <= a).toBe(true)
     expect(b).toBe(0) // 250 − payin(100+) − 300 < 0 dès le 1er franc
+  })
+})
+
+describe("revue Copilot #88", () => {
+  it("1 F (frais acheteur 250, pay-in 3 % + 100, payout 300) : devis irréalisable signalé, net vendeur jamais négatif", () => {
+    const m = marginAt(PLANS[0], 1, AGG, withZl(platformPricingFromRows(rows(true))))
+    expect(m.zero_loss_adjustment).toMatchObject({ infeasible: true, applied: false, min_commission: 158 })
+    expect(m.seller_net_amount).toBeGreaterThanOrEqual(0)
+  })
+
+  it("payout fourni seulement dans zeroLoss : la marge affichée le déduit (= margin_after), payout_fee exposé", () => {
+    const union = plan("COOP_PRO", "Union", "cooperative", 20_000, 0.06, 1_000_000, 60_000)
+    const agg = { rate: 0.06, fixed: 100, alertBelow: 2000 }
+    const p: PlatformPricing = {
+      ...platformPricingFromRows(rows(false)),
+      zeroLoss: { enabled: true, aggregatorRate: 0.06, aggregatorFixed: 100, payoutFeeCost: 300 },
+    }
+    const m = marginAt(union, 100_000, agg, p)
+    expect(m.payout_fee).toBe(300)
+    expect(m.gwa_net_margin).toBe(m.zero_loss_adjustment!.margin_after)
   })
 })
 
@@ -76,6 +98,12 @@ describe("tableaux du simulateur (rendu serveur)", () => {
     expect(h).toContain("zéro perte SIMULÉ appliqué aux deux côtés")
     // une cellule de commission relevée porte la mention « simulé »
     expect(h).toMatch(/<span class="ml-1 text-xs text-amber-700">simulé<\/span>/)
+  })
+
+  it("case cochée : un petit panier irréalisable est signalé « irréalisable »", () => {
+    const h = renderToStaticMarkup(createElement(MarginSimulatorTables, { plans: PLANS, aggregator: AGG, platform: withZl(base), basket: 1 }))
+    expect(h).toContain('data-testid="zero-loss-infeasible"')
+    expect(h).toContain("irréalisable")
   })
 
   it("clé payout_fee_cost absente : erreur visible, jamais de repli silencieux à 0", () => {
