@@ -441,6 +441,14 @@ export async function executeHardDelete(
     return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false, { state: String(purged).slice(0, 40) })
   }
 
+  // 4 bis. QA @763432a P2 : gwa_execute_claimed_purge a mis les fichiers Storage du compte en file
+  //        d'effacement (profile_storage_erasure_queue), comme le repli. Suppression ici avec le même
+  //        mécanisme (eraseQueuedStorage). Aussi sur ALREADY_DELETED : reprend une file restée pending
+  //        ou failed après un essai précédent. Un échec Storage ne bloque pas la purge (ligne failed,
+  //        réessayable).
+  const storage = await eraseQueuedStorage(admin, target)
+  if (storage.failed > 0) console.error("[profile-deletion] purge : fichiers à réessayer", storage.failed)
+
   // 5. Profil résiduel (si aucune cascade)
   const { data: still, error: stillError } = await admin.from("profiles").select("id").eq("id", target).maybeSingle()
   if (stillError) return fail(502, "PROFILE_CHECK_FAILED", "Vérification du profil impossible. Réessayez.")

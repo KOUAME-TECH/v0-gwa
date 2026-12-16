@@ -743,6 +743,37 @@ describe("purge : grâce, gels, écritures, ordre sûr et reprise", () => {
     expect(state.calls).not.toContain("auth.deleteUser")
   })
 
+  it("QA @763432a P2 : purge dure → fichiers Storage de la file supprimés (même mécanisme que le repli)", async () => {
+    state.queue = [
+      { id: "q1", bucket_id: "kyc-documents", prefix: `${TARGET}/` },
+      { id: "q2", bucket_id: "avatars", prefix: `${TARGET}/` },
+    ]
+    state.storageObjects = { [`kyc-documents/${TARGET}`]: ["cni.jpg"], [`avatars/${TARGET}`]: ["a.png"] }
+    const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), target_user_id: TARGET }, state.userId)
+    expect(r.ok).toBe(true)
+    expect(state.calls.indexOf("rpc:gwa_execute_claimed_purge")).toBeLessThan(state.calls.indexOf("storage.remove:kyc-documents"))
+    expect(state.removed.sort()).toEqual([`avatars/${TARGET}/a.png`, `kyc-documents/${TARGET}/cni.jpg`])
+    expect(state.updates.filter((u) => u.table === "profile_storage_erasure_queue").map((u) => u.values.status)).toEqual(["done", "done"])
+  })
+
+  it("QA @763432a P2 : purge déjà faite (ALREADY_DELETED) → file Storage reprise", async () => {
+    state.purge = "ALREADY_DELETED"
+    state.queue = [{ id: "q1", bucket_id: "avatars", prefix: `${TARGET}/` }]
+    state.storageObjects = { [`avatars/${TARGET}`]: ["a.png"] }
+    const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), target_user_id: TARGET }, state.userId)
+    expect(r.ok).toBe(true)
+    expect(state.removed).toEqual([`avatars/${TARGET}/a.png`])
+  })
+
+  it("QA @763432a P2 : purge refusée (PURGE_STATE_CHANGED) → aucun fichier Storage touché", async () => {
+    state.purge = "PURGE_STATE_CHANGED"
+    state.queue = [{ id: "q1", bucket_id: "avatars", prefix: `${TARGET}/` }]
+    state.storageObjects = { [`avatars/${TARGET}`]: ["a.png"] }
+    const r = await executeHardDelete(adminClient, adminClient.auth.admin, { ...req(), target_user_id: TARGET }, state.userId)
+    expect(r).toMatchObject({ ok: false, code: "PURGE_STATE_CHANGED" })
+    expect(state.removed).toEqual([])
+  })
+
   it("profil résiduel après suppression auth (sans cascade) → supprimé ensuite", async () => {
     state.profileStillThere = true
     const r = await run()

@@ -96,6 +96,10 @@ toutes les tables de `public` à RLS où `authenticated` a un droit d'écriture 
   compte auth dans la même transaction. Retour `DELETED`, `ALREADY_DELETED` ou le code de refus. Effet de bord : la suppression
   du compte ne passe plus par l'API GoTrue ; elle reste un `DELETE` sur `auth.users` avec les mêmes cascades et triggers
   (pseudonymisation, subscription_requests). À confirmer par QA.
+  QA @763432a : la purge SQL met aussi les fichiers Storage du compte en file d'effacement
+  (`profile_storage_erasure_queue`, même liste de buckets que le repli) et l'API les supprime ensuite avec `eraseQueuedStorage` ;
+  elle journalise `AUTH_USER_DELETED_SQL` dans `profile_deletion_events` (request_id + pseudo_id, sans user_id ni PII), car le
+  `DELETE` SQL n'écrit pas l'entrée d'audit GoTrue « user deleted ».
 - **Propriétaires storage / realtime (P1-2, P2)** — catalogue prod, lecture seule, 16/12 : `storage.objects` appartient à
   `supabase_storage_admin`, `realtime.messages` à `supabase_realtime_admin` ; `postgres` (super=false) est membre de anon,
   authenticated, service_role, authenticator, pg_monitor, pg_read_all_data, pg_signal_backend, pg_create_subscription et
@@ -104,14 +108,36 @@ toutes les tables de `public` à RLS où `authenticated` a un droit d'écriture 
 - 093 ne pose les policies RESTRICTIVE (INSERT / UPDATE / DELETE, authenticated) sur ces deux tables que si l'exécutant est
   propriétaire, membre du rôle propriétaire (`pg_has_role … 'USAGE'`) ou superutilisateur ; sinon `RAISE NOTICE`
   « AVERTISSEMENT : policies de garde NON posées … » et la migration continue. Le rollback suit la même règle.
-- **093b** (`scripts/schema/093b_storage_policies.sql`, rollback `093b_storage_policies.rollback.sql`) : à exécuter après 093
-  par un rôle habilité, c'est-à-dire propriétaire de la table ou membre de ce rôle. Voies : éditeur SQL du dashboard
-  (Storage > Policies pour storage) si la session y agit comme rôle habilité, ou `SET ROLE supabase_storage_admin` /
-  `SET ROLE supabase_realtime_admin` si la session peut le faire. **Non vérifié** : on ne sait pas si le dashboard permet
-  d'agir comme ces rôles ; aucune branche Supabase (pas d'abonnement). Vérification avant (lecture seule) :
+- **093b scindé (QA @763432a, condition 1)** : l'ancien `093b_storage_policies.sql` traitait les deux tables dans une seule
+  transaction ; exécuté par l'un des propriétaires, il échouait sur « must be owner » de l'autre table et ne posait rien. Il est
+  remplacé par deux scripts indépendants, chacun avec son rollback :
+  - `scripts/schema/093b_storage.sql` / `093b_storage.rollback.sql` : policies RESTRICTIVE sur `storage.objects` uniquement ;
+    à exécuter par `supabase_storage_admin` (ou un membre avec USAGE, ou un superutilisateur) ;
+  - `scripts/schema/093b_realtime.sql` / `093b_realtime.rollback.sql` : policies RESTRICTIVE sur `realtime.messages` uniquement ;
+    à exécuter par `supabase_realtime_admin` (idem).
+  Chaque script commence par un garde-fou : si l'exécutant n'est pas habilité (ou ne peut pas accéder au schéma), `RAISE EXCEPTION`
+  avec un message clair, avant toute écriture, et rien n'est posé. Idempotents. Les notices de 093 et de son rollback, et le
+  verify, nomment le script correspondant à chaque table. À exécuter après 093 ; rollbacks 093b avant le rollback de 093.
+  Vérification avant (lecture seule) :
   `SELECT current_user, c.oid::regclass, pg_get_userbyid(c.relowner) AS owner, pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c WHERE c.oid IN (to_regclass('storage.objects'), to_regclass('realtime.messages'));`
   Vérification après : les deux lignes `AVERTISSEMENT_…` du verify doivent indiquer « posées (3/3) ».
-  Rollback 093b avant le rollback de 093.
+- **Aucune voie supportée connue (QA @763432a, condition 2)** : l'éditeur SQL du dashboard exécute en tant que `postgres`, et
+  `postgres` n'est membre ni de `supabase_storage_admin` ni de `supabase_realtime_admin`. Les scripts scindés ne changent pas ce
+  point : ils rendent seulement chaque partie exécutable par son propriétaire, si une voie d'exécution comme ce rôle existe.
+  **Alternative étudiée** :
+  - *Garde dans les policies existantes* : modifier les policies d'écriture existantes de `storage.objects` / `realtime.messages`
+    (ALTER POLICY) exige d'être propriétaire de la table, comme CREATE POLICY. Même blocage pour `postgres`.
+  - *Trigger* sur ces tables : CREATE TRIGGER exige aussi d'être propriétaire. Même blocage.
+  - *Contrôle côté API* : les téléversements Storage partent du navigateur avec le client Supabase et le JWT de l'utilisateur
+    (`createBrowserClient`, ex. `app/publier/page.tsx`, `app/dashboard/products/[id]/edit/page.tsx`,
+    `app/cooperatives/create/page.tsx`, `lib/chat/upload.ts`), directement vers l'API Storage, sans passer par une route Next.js.
+    Idem pour Realtime (canaux ouverts depuis le navigateur, ex. `components/chat/chat-conversation.tsx`). Un garde dans nos
+    routes ne couvre donc pas ces écritures. Faire passer tous les téléversements par une route serveur (service_role après
+    contrôle du membre) serait une refonte de plusieurs écrans, hors périmètre de #90, et laisserait Realtime non couvert.
+  - Conclusion : aucune alternative applicable par `postgres` ne couvre proprement le risque. Tant qu'aucune voie d'exécution
+    comme les propriétaires n'est trouvée (question au support Supabase à trancher par Yao), storage et realtime restent sans
+    garde pendant la durée de vie de l'access token (≤ 1 h) d'un membre bloqué ; le ban et la révocation des sessions empêchent
+    d'en obtenir un nouveau. Condition de mise en prod avant d'activer `profile_deletion`.
 - Tant que 093b n'est pas appliquée, un membre bloqué peut encore écrire dans storage et realtime pendant la fenêtre de
   l'access token : le verify l'affiche en **AVERTISSEMENT** séparé (sans faire échouer le verify).
 - Le verify détecte aussi les fonctions DEFINER qui font un `TRUNCATE`.
