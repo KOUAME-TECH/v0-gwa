@@ -423,17 +423,22 @@ export async function executeHardDelete(
     return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false, { state: String(claim).slice(0, 40) })
   }
 
-  // 4. Compte auth (cascade profil)
-  const { error: authError } = await authAdmin.deleteUser(target)
-  if (authError && /PURGE_ABORTED_STATE_CHANGED/.test(String(authError.message || ""))) {
-    return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false)
-  }
-  if (authError && !isAuthUserMissing(authError)) {
+  // 4. Compte auth (cascade profil), exécuté EN SQL par gwa_execute_claimed_purge (QA @2102a9b) :
+  //    verrous + revérification (demande toujours approved, réclamée, profil supprimé, aucun gel ni
+  //    litige) et suppression dans la même transaction. Une restauration intercalée après la
+  //    réclamation annule donc la purge, même si elle a effacé la réclamation.
+  const { data: purged, error: purgeError } = await admin.rpc("gwa_execute_claimed_purge", { p_request: req.id })
+  if (purgeError) {
+    const { error: releaseError } = await admin.rpc("gwa_release_purge_claim", { p_request: req.id })
+    if (releaseError) console.error("[profile-deletion] libération de la réclamation", String(releaseError.code || "").slice(0, 20))
     return fail(
       502,
       "AUTH_DELETE_FAILED",
-      "Suppression du compte impossible (données liées ou erreur Auth). Le profil reste supprimé logiquement ; la purge est réessayable.",
+      "Suppression du compte impossible (données liées ou erreur SQL). Le profil reste supprimé logiquement ; la purge est réessayable.",
     )
+  }
+  if (purged !== "DELETED" && purged !== "ALREADY_DELETED") {
+    return refuse(409, "PURGE_STATE_CHANGED", PURGE_STATE_CHANGED_MESSAGE, false, { state: String(purged).slice(0, 40) })
   }
 
   // 5. Profil résiduel (si aucune cascade)
