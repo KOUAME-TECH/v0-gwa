@@ -12,6 +12,8 @@
  * les route handlers et les server components.
  */
 
+import { BACKOFFICE_FLAGS } from "@/lib/feature-flags/backoffice"
+
 export const WALLET_FLAG = "wallet" as const
 
 /** Clés gérées par le back-office. Toute autre clé est refusée en écriture. */
@@ -29,6 +31,8 @@ export const KNOWN_FEATURE_FLAGS = [
   "maintenance_mode",
   "four_eyes_pricing",
   "four_eyes_payouts",
+  // Lot B + D2 (#106–#110, migration 110) : tous éteints par défaut.
+  ...BACKOFFICE_FLAGS,
 ] as const
 
 export type FeatureFlagKey = (typeof KNOWN_FEATURE_FLAGS)[number]
