@@ -28,6 +28,12 @@ jobs:
   deploy:
     name: Déployer en production
     runs-on: ubuntu-latest
+    # Liste blanche des personnes autorisées à déployer : MYSTERE-arch uniquement.
+    # Toute modification de cette liste passe par une PR revue.
+    # Si la condition est fausse, le job est « skipped » ; l'étape de vérification
+    # ci-dessous échoue explicitement si le job s'exécute malgré tout.
+    if: github.ref == 'refs/heads/main' && github.actor == 'MYSTERE-arch'
+    # Secrets lus depuis l'environment « production » (noms insensibles à la casse).
     environment: production
     timeout-minutes: 30
     env:
@@ -35,6 +41,23 @@ jobs:
       INPUT_SHA: ${{ inputs.sha }}
       INPUT_MIGRATIONS_OK: ${{ inputs.migrations_requises_appliquees }}
     steps:
+      - name: Vérifier la personne qui lance et la référence
+        shell: bash
+        env:
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          # Liste blanche codée en dur : MYSTERE-arch uniquement (modifier via PR).
+          if [[ "$ACTOR" != "MYSTERE-arch" ]]; then
+            echo "::error::@$ACTOR n'est pas autorisé à déployer en production (liste blanche : MYSTERE-arch)."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Ce workflow doit être lancé depuis la branche main (référence utilisée : $GITHUB_REF)."
+            exit 1
+          fi
+          echo "Lancé par @$ACTOR depuis $GITHUB_REF : autorisé."
+
       - name: Valider les entrées et la référence du workflow
         id: validate
         shell: bash
@@ -107,7 +130,7 @@ jobs:
           set -euo pipefail
           for v in VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
             if [[ -z "${!v}" ]]; then
-              echo "::error::Secret $v absent ou vide dans l'environnement production."
+              echo "::error::Secret $v absent ou vide dans l'environment GitHub production."
               exit 1
             fi
           done

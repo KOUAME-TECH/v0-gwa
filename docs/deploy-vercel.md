@@ -6,16 +6,30 @@ Workflow : [`.github/workflows/deploy-vercel-prod.yml`](../.github/workflows/dep
 
 L'intégration Git de Vercel refuse de déployer ce repo : il appartient à une organisation GitHub
 privée et le compte Vercel est sur le plan Hobby. Ce workflow déploie avec la CLI Vercel, en
-s'authentifiant par un token Vercel, sans passer par l'intégration Git. Il reste dans les offres
-gratuites (minutes GitHub Actions, plan Hobby).
+s'authentifiant par un token Vercel, sans passer par l'intégration Git.
+
+## Protections en place (pas de reviewers requis)
+
+L'environment GitHub avec **reviewers requis** n'est pas disponible sur notre plan pour un repo
+privé d'organisation (Free, Pro ou Team : reviewers requis réservés aux repos publics).
+Les protections restantes sont :
+
+1. **Lancement manuel** (`workflow_dispatch`) par une personne qui a le droit `write` sur le repo.
+2. **Liste blanche codée en dur** : `github.actor == 'MYSTERE-arch'` uniquement, au niveau du job
+   (`if:`) et dans une étape qui échoue explicitement. **Modifier cette liste passe par une PR revue.**
+   Elle remplace les reviewers requis.
+3. **Branche `main` seule** : `if: github.ref == 'refs/heads/main'` au niveau du job, plus le même
+   contrôle en étape. La définition du workflow exécutée vient donc de `main`.
+4. **Contrôle d'ancêtre** : le SHA doit être `main` ou un ancêtre de `origin/main`
+   (`git merge-base --is-ancestor`), sinon le job échoue avant tout appel à Vercel.
+5. **Case de confirmation des migrations** : `migrations_requises_appliquees` doit être cochée.
+
+Limite connue : sans reviewers requis, il n'y a pas de seconde validation par une autre personne.
+La liste blanche limite seulement qui peut lancer.
 
 ## Prérequis (avant le premier lancement)
 
-1. **Environnement GitHub `production` protégé** (Settings → Environments → `production`) :
-   - **Required reviewers** : au moins une personne, idéalement différente de celle qui lance ;
-   - **Deployment branches** : `main` uniquement.
-   Au 09/12, l'API GitHub ne montre aucune règle de protection sur cet environnement (constat QA).
-2. **Secrets de l'environnement `production`** :
+1. **Secrets de l'environment GitHub `production`** (pas des secrets de repo) :
 
    | Secret | Valeur |
    |---|---|
@@ -23,30 +37,48 @@ gratuites (minutes GitHub Actions, plan Hobby).
    | `VERCEL_ORG_ID` | `team_KUeqdoY34PvZoLu9pZYo284N` |
    | `VERCEL_PROJECT_ID` | `prj_6rxrwGIg7IhfuprNGnecPl2mncoK` |
 
-3. **Migrations** : vérifier que les migrations requises par le SHA à déployer sont appliquées en
+   Le job déclare `environment: production` et lit `secrets.VERCEL_*`. Les noms d'environment sont
+   insensibles à la casse (`Production` existe déjà dans le repo).
+   Si un des trois secrets est vide, l'étape « Récupérer la configuration » échoue explicitement.
+
+   Disponibilité selon la doc GitHub, pour un repo **privé** d'organisation :
+   - **Free** : environments et secrets d'environment non disponibles (réservés aux repos publics).
+     Si le repo passe de public à privé, les secrets d'environment sont ignorés.
+   - **Team** : environments et secrets d'environment disponibles ; reviewers requis non disponibles.
+   Le plan de l'organisation est à confirmer par le Coordinator. Si les secrets d'environment ne
+   sont pas disponibles, c'est bloquant : ne pas basculer vers des secrets de repo sans décision.
+2. **Migrations** : vérifier que les migrations requises par le SHA à déployer sont appliquées en
    prod (comparer la liste `scripts/schema/` du résumé avec le registre des migrations).
 
 ## Token
 
 - Token Vercel **limité à l'équipe `kouametech`** (pas de portée compte personnel ni autres équipes).
-- **Expiration courte** ; rotation après usage ou à l'échéance.
-- Saisie directe dans les secrets GitHub de l'environnement `production` : le token ne transite
-  par aucun chat ni log.
-- Portée et expiration **à confirmer par le Coordinator** (non vérifiables depuis le code).
+- Stocké **uniquement** comme secret de l'environment `production` (`VERCEL_TOKEN`).
+- Saisie directe dans les secrets GitHub : le token ne transite par aucun chat ni log.
+- Portée **à confirmer par le Coordinator** (non vérifiable depuis le code).
+
+### Rotation à J+30
+
+| Élément | Valeur |
+|---|---|
+| Date de création | ____ (à renseigner à la création du token) |
+| Date d'expiration | ____ (création + 30 jours au plus) |
+
+Procédure :
+1. Créer un nouveau token Vercel limité à l'équipe `kouametech`, expiration ≤ 30 jours.
+2. Remplacer la valeur du secret `VERCEL_TOKEN` de l'environment `production`.
+3. Révoquer l'ancien token dans Vercel.
+4. Noter la nouvelle date de création et la nouvelle date d'expiration dans ce tableau (via PR).
+5. Au prochain déploiement prévu, vérifier que le run passe l'étape `vercel pull`.
 
 ## Garde-fous
 
 - **Déclenchement manuel uniquement** (`workflow_dispatch`), entrées obligatoires :
   - `sha` : 40 caractères hexadécimaux (casse normalisée en minuscules) ;
   - `migrations_requises_appliquees` (booléen, défaut `false`) : le job refuse si la case n'est pas cochée.
-- Le workflow doit être lancé **depuis la branche `main`** : sinon la définition du workflow
-  elle-même pourrait venir d'une branche non revue.
-- Le SHA doit être `main` ou un ancêtre de `origin/main` (`git merge-base --is-ancestor`),
-  sinon le job échoue avant tout appel à Vercel. Un ancien commit de main, comme `ac9a091`,
-  passe ce contrôle.
 - `permissions: contents: read` uniquement ; `persist-credentials: false` sur le checkout.
-- Un seul déploiement à la fois (`concurrency`, sans annulation du déploiement en cours).
-- `environment: production` (voir « Prérequis »).
+- Un seul déploiement à la fois (`concurrency: deploy-vercel-prod`, `cancel-in-progress: false`).
+- `environment: production` pour lire les secrets d'environment (sans reviewers requis).
 - Actions épinglées par SHA complet :
   - `actions/checkout` v7.0.1 → `3d3c42e5aac5ba805825da76410c181273ba90b1`
   - `actions/setup-node` v7.2.0 → `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`
@@ -61,11 +93,11 @@ gratuites (minutes GitHub Actions, plan Hobby).
 
 ## Utilisation
 
-1. Onglet Actions → « Deploy Vercel Production (CLI) » → *Run workflow*.
-2. *Use workflow from* : `main`.
-3. `sha` : le SHA complet validé par QA (ex. la tête de `main`).
-4. Cocher « migrations requises appliquées » après vérification.
-5. Un reviewer approuve l'environnement `production`.
+1. Se connecter en tant que `MYSTERE-arch`.
+2. Onglet Actions → « Deploy Vercel Production (CLI) » → *Run workflow*.
+3. *Use workflow from* : `main`.
+4. `sha` : le SHA complet validé par QA (ex. la tête de `main`).
+5. Cocher « migrations requises appliquées » après vérification.
 6. Le résumé du run affiche le SHA déployé, l'URL et l'ID (`dpl_…`) du déploiement, et la liste
    des fichiers `scripts/schema/NNN_*.sql` présents au SHA (dont ceux ≥ 090).
 
@@ -87,12 +119,11 @@ Relancer **ce même workflow** avec le SHA précédent validé, par exemple
 `ac9a091` est un ancêtre de main (vérifié : merge-base de `ac9a091` et main = `ac9a091`),
 donc le contrôle d'ancêtre l'accepte sans modification.
 
-1. Actions → « Deploy Vercel Production (CLI) » → *Run workflow*, depuis `main`.
+1. Actions → « Deploy Vercel Production (CLI) » → *Run workflow*, depuis `main`, en tant que `MYSTERE-arch`.
 2. `sha` = SHA précédent complet.
 3. Cocher « migrations requises appliquées » : un ancien code reste compatible avec une base
    plus récente seulement si les migrations appliquées sont additives (ex. ac9a091 n'appelle pas
    la RPC de la 091).
-4. Approbation par un reviewer.
 
 L'ancien `.github/workflows/vercel-production.yml` est supprimé par cette PR (récupérable dans
 l'historique git) : il n'existe plus d'autre chemin de déploiement production par Actions.
