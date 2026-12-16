@@ -36,7 +36,8 @@ describe("adminJson / denyAdminAccess — Cache-Control private, no-store", () =
       const src = readFileSync(f, "utf8")
       // Toute réponse 401/403 construite ici doit passer par adminJson / denyAdminAccess.
       expect(src, f).not.toMatch(/NextResponse\.json\([\s\S]{0,300}status:\s*40[13](?![\s\S]{0,80}no-store)/)
-      expect(src, f).toMatch(/denyAdminAccess|adminJson/)
+      // Les routes de suppression de profils (#90) ont leur propre helper json() basé sur NO_STORE (private, no-store).
+      expect(src, f).toMatch(/denyAdminAccess|adminJson|NO_STORE/)
     }
   })
 
