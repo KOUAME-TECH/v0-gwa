@@ -137,20 +137,27 @@ const catalog = async () => (await db.query(`select
   (select coalesce(json_agg(json_build_object('n', proname, 'md5', md5(pg_get_functiondef(oid)), 'acl', proacl::text) order by proname), '[]') from pg_proc where pronamespace = 'public'::regnamespace) procs,
   (select coalesce(json_agg(json_build_object('n', tgname, 'def', pg_get_triggerdef(oid)) order by tgname), '[]') from pg_trigger where tgrelid = 'public.orders'::regclass and not tgisinternal) trg,
   (select coalesce(json_agg(json_build_object('n', tgname, 'def', pg_get_triggerdef(oid)) order by tgname), '[]') from pg_trigger where tgrelid = 'public.platform_settings'::regclass and not tgisinternal) strg,
-  (select json_agg(json_build_object('k', key, 'v', value, 'd', description) order by key) from public.platform_settings) settings`)).rows[0]
+  (select json_agg(json_build_object('k', key, 'v', value, 'd', description) order by key) from public.platform_settings) settings,
+  (select relacl::text from pg_class where oid = 'public.platform_settings'::regclass) sacl,
+  obj_description('public.platform_settings'::regclass, 'pg_class') scomment`)).rows[0]
 const orderRows = async () => (await db.query(`select ${COLS}, payout_ref from public.orders order by payout_ref, subtotal`)).rows
 const margin = (r, payout) => r.seller_commission + Number(r.buyer_service_fee) - Math.round((Number(r.product_price) + Number(r.buyer_service_fee)) * 0.03 + 100) - payout
 
+const truncGrants = async () => (await db.query("select grantee from information_schema.role_table_grants where table_schema='public' and table_name='platform_settings' and privilege_type='TRUNCATE' order by grantee")).rows.map((r) => r.grantee)
+const settingsRows = async () => (await db.query("select key, value from public.platform_settings order by key")).rows
+const tableComment = async () => (await db.query("select obj_description('public.platform_settings'::regclass, 'pg_class') c")).rows[0].c
 // 0. Commandes existantes avant 094
 const baseline = {}
 for (const s of [S1, S3]) for (const p of PRICES) baseline[`${s}:${p}`] = await insert(s, p, "before")
 const before = await catalog()
+const truncBefore = await truncGrants()
+const commentBefore = await tableComment()
 const rowsBefore = await orderRows()
 
 // 1. Application, drapeau éteint
 await db.exec(UP)
 const v = (await db.query(VERIFY)).rows
-eq("verify lecture seule : 13 vérifications, toutes à true", [v.length, v.filter((r) => r.ok !== true).map((r) => r.check)], [13, []])
+eq("verify lecture seule : 17 vérifications, toutes à true", [v.length, v.filter((r) => r.ok !== true).map((r) => r.check)], [17, []])
 eq("094 ne modifie aucune commande existante", await orderRows(), rowsBefore)
 eq("clé seedée éteinte", (await db.query(`select value from public.platform_settings where key='zero_loss_guard'`)).rows[0].value, { enabled: false, min_basket_fcfa: 0 })
 let same = true
@@ -302,10 +309,43 @@ await db.exec(`update public.platform_settings set value = ${ON} where key='zero
 eq("payout_fee_cost rétabli, drapeau allumé : garde normale (Graine 10 M → 300 158)", (await insert(S1, 10000000, "feeback")).seller_commission, 300158)
 await db.exec(`delete from public.orders where payout_ref in ('feeoff', 'feeon', 'feeback')`)
 
+// 4d. Durcissement 4 : TRUNCATE de platform_settings refusé aux rôles non fiables
+eq("TRUNCATE avant 094 (état prod relevé par QA) : anon, authenticated, postgres, service_role", truncBefore, ["anon", "authenticated", "postgres", "service_role"])
+eq("après 094 : anon et authenticated sans TRUNCATE (postgres et service_role conservés)", await truncGrants(), ["postgres", "service_role"])
+await db.exec("update public.platform_settings set value = " + ON + " where key='zero_loss_guard'")
+for (const [who, role, sub] of [["admin", "authenticated", ADMIN], ["super_admin", "authenticated", SUPER], ["membre", "authenticated", MEMBER], ["anon", "anon", null]]) {
+  const rows0 = await settingsRows()
+  const audit0 = (await audit()).length
+  r1 = await asRole(role, sub, "truncate public.platform_settings")
+  eq(who + " : TRUNCATE platform_settings refusé", /permission denied|zero_loss_guard_truncate_forbidden/.test(r1.error || ""), true)
+  eq(who + " : TRUNCATE refusé, platform_settings intacte (clé zero_loss_guard comprise)", await settingsRows(), rows0)
+  eq(who + " : TRUNCATE refusé, aucune ligne d'audit", (await audit()).length, audit0)
+}
+// Défense en profondeur : même si TRUNCATE est rendu par erreur à authenticated / anon, le trigger refuse.
+await db.exec("grant truncate on public.platform_settings to anon, authenticated")
+for (const [who, role, sub] of [["admin", "authenticated", ADMIN], ["membre", "authenticated", MEMBER], ["anon", "anon", null]]) {
+  r1 = await asRole(role, sub, "truncate public.platform_settings")
+  eq(who + " : TRUNCATE refusé par le trigger même avec le droit rendu (zero_loss_guard_truncate_forbidden)", /zero_loss_guard_truncate_forbidden/.test(r1.error || ""), true)
+  eq(who + " : clé zero_loss_guard toujours présente et allumée", (await flag())?.enabled, true)
+}
+await db.exec("revoke truncate on public.platform_settings from anon, authenticated")
+// Rôle de confiance : TRUNCATE possible (comportement des rôles serveur / migration).
+await db.exec("begin; set local role service_role; truncate public.platform_settings; rollback;")
+ok("service_role : TRUNCATE toujours possible (rôle de confiance), annulé ensuite")
+eq("droits TRUNCATE après les essais : anon et authenticated toujours sans TRUNCATE", await truncGrants(), ["postgres", "service_role"])
+await db.exec("update public.platform_settings set value = '{\"enabled\": false, \"min_basket_fcfa\": 0}'::jsonb where key='zero_loss_guard'")
+// Réapplication de 094 : la mémoire des droits d'origine n'est pas écrasée par l'état déjà révoqué.
+const commentApplied = await tableComment()
+await db.exec(UP)
+eq("094 rejouée : mémoire des droits TRUNCATE d'origine inchangée", await tableComment(), commentApplied)
+eq("094 rejouée : anon et authenticated toujours sans TRUNCATE", await truncGrants(), ["postgres", "service_role"])
+
 // 5. Rollback exact
 const rowsBeforeRollback = await orderRows()
 await db.exec(DOWN)
-eq("rollback : catalogue (fonctions, ACL, triggers de orders) et platform_settings identiques à l'état d'avant 094", await catalog(), before)
+eq("rollback : catalogue (fonctions, ACL, triggers de orders, droits et commentaire de platform_settings) et platform_settings identiques à l'état d'avant 094", await catalog(), before)
+eq("rollback : droits TRUNCATE d'origine restaurés", await truncGrants(), truncBefore)
+eq("rollback : commentaire de table d'origine restauré", await tableComment(), commentBefore)
 eq("rollback : aucune commande modifiée", await orderRows(), rowsBeforeRollback)
 eq("après rollback : tarification d'origine (Graine 10 M = 12 000)", (await insert(S1, 10000000, "after")).seller_commission, 12000)
 await db.exec(DOWN)

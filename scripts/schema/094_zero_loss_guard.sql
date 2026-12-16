@@ -48,6 +48,13 @@
 --  3. Drapeau allumé : si platform_settings.payout_fee_cost est absent, NULL, JSON null ou non numérique,
 --     l'INSERT est refusé (zero_loss_payout_fee_missing) au lieu de compter le payout à 0. Drapeau éteint :
 --     aucun effet.
+--  4. TRUNCATE de platform_settings (NO-GO QA sur #97 @85f4d08) : les triggers ligne par ligne et la RLS ne
+--     couvrent pas TRUNCATE, qui effacerait la clé zero_loss_guard sans trace. REVOKE TRUNCATE ON
+--     public.platform_settings FROM PUBLIC, anon, authenticated, et trigger BEFORE TRUNCATE FOR EACH
+--     STATEMENT trg_zero_loss_guard_settings_no_truncate : refuse (zero_loss_guard_truncate_forbidden) sauf
+--     aux mêmes rôles de confiance que la garde du drapeau (postgres, service_role, supabase_admin, SQL
+--     direct). Les droits TRUNCATE d'origine (et le commentaire éventuel de la table) sont mémorisés une
+--     seule fois dans le commentaire de table, pour que le rollback les restaure exactement.
 
 BEGIN;
 
@@ -165,6 +172,58 @@ DROP TRIGGER IF EXISTS trg_zero_loss_guard_settings_audit ON public.platform_set
 CREATE TRIGGER trg_zero_loss_guard_settings_audit
   AFTER INSERT OR UPDATE OR DELETE ON public.platform_settings
   FOR EACH ROW EXECUTE FUNCTION public.zero_loss_guard_settings_audit();
+
+-- Durcissement 4 : TRUNCATE de platform_settings fermé aux rôles clients -------------------------------------
+-- 4a. Mémoire des droits TRUNCATE d'origine (et du commentaire de table d'origine), écrite une seule fois :
+--     une réapplication de 094 ne doit pas mémoriser l'état déjà révoqué. Lue par le rollback.
+DO $do$
+DECLARE
+  c_mark constant text := '[094 truncate_acl ';
+  v_comment text := obj_description('public.platform_settings'::regclass, 'pg_class');
+  v_acl jsonb;
+BEGIN
+  IF v_comment IS NULL OR position(c_mark in v_comment) = 0 THEN
+    SELECT COALESCE(jsonb_agg(DISTINCT g.grantee ORDER BY g.grantee), '[]'::jsonb) INTO v_acl
+    FROM information_schema.role_table_grants g
+    WHERE g.table_schema = 'public' AND g.table_name = 'platform_settings' AND g.privilege_type = 'TRUNCATE'
+      AND g.grantee IN ('PUBLIC', 'anon', 'authenticated');
+    EXECUTE format('COMMENT ON TABLE public.platform_settings IS %L',
+      COALESCE(v_comment || E'\n', '') || c_mark
+      || jsonb_build_object('grantees', v_acl, 'comment', v_comment)::text || ']');
+  END IF;
+END
+$do$;
+
+-- 4b. Plus de TRUNCATE pour les rôles clients.
+REVOKE TRUNCATE ON TABLE public.platform_settings FROM PUBLIC, anon, authenticated;
+
+-- 4c. Trigger d'instruction : refuse TRUNCATE sauf aux rôles de confiance (même liste que la garde du drapeau).
+CREATE OR REPLACE FUNCTION public.zero_loss_guard_settings_no_truncate()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+  v_role text := current_setting('role', true);
+BEGIN
+  -- Rôles de confiance : migrations, SQL Editor (postgres), serveur (service_role).
+  IF v_role IS NULL OR v_role IN ('none', 'postgres', 'service_role', 'supabase_admin') THEN
+    RETURN NULL;
+  END IF;
+  RAISE EXCEPTION 'zero_loss_guard_truncate_forbidden'
+    USING ERRCODE = '42501',
+          DETAIL = format('role=%s op=%s', v_role, TG_OP),
+          HINT = 'TRUNCATE de public.platform_settings réservé aux rôles de confiance (094).';
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.zero_loss_guard_settings_no_truncate() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_zero_loss_guard_settings_no_truncate ON public.platform_settings;
+CREATE TRIGGER trg_zero_loss_guard_settings_no_truncate
+  BEFORE TRUNCATE ON public.platform_settings
+  FOR EACH STATEMENT EXECUTE FUNCTION public.zero_loss_guard_settings_no_truncate();
 
 INSERT INTO public.platform_settings (key, value, description)
 VALUES (

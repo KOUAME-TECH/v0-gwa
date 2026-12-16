@@ -3,8 +3,10 @@
 
 -- Avant application (précondition) : rien de 094 n'existe.
 -- SELECT 'avant: clé absente' AS check, NOT EXISTS (SELECT 1 FROM public.platform_settings WHERE key = 'zero_loss_guard') AS ok
--- UNION ALL SELECT 'avant: fonctions absentes', NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname IN ('orders_zero_loss_guard', 'zero_loss_guard_settings_guard', 'zero_loss_guard_settings_audit'))
--- UNION ALL SELECT 'avant: triggers absents', NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('trg_z_orders_zero_loss_guard', 'trg_zero_loss_guard_settings_guard', 'trg_zero_loss_guard_settings_audit'));
+-- UNION ALL SELECT 'avant: fonctions absentes', NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname IN ('orders_zero_loss_guard', 'zero_loss_guard_settings_guard', 'zero_loss_guard_settings_audit', 'zero_loss_guard_settings_no_truncate'))
+-- UNION ALL SELECT 'avant: triggers absents', NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('trg_z_orders_zero_loss_guard', 'trg_zero_loss_guard_settings_guard', 'trg_zero_loss_guard_settings_audit', 'trg_zero_loss_guard_settings_no_truncate'));
+-- Relever aussi avant application les droits TRUNCATE de platform_settings (094 les mémorise pour le rollback) :
+-- SELECT grantee, privilege_type FROM information_schema.role_table_grants WHERE table_schema = 'public' AND table_name = 'platform_settings' AND privilege_type = 'TRUNCATE' ORDER BY grantee;
 
 -- Après application :
 SELECT 'clé zero_loss_guard présente et éteinte' AS check,
@@ -79,4 +81,27 @@ SELECT 'durcissement 3 : payout_fee_cost présent et numérique',
        EXISTS (SELECT 1 FROM public.platform_settings
                WHERE key = 'payout_fee_cost'
                  AND (jsonb_typeof(value) = 'number'
-                      OR (jsonb_typeof(value) = 'string' AND (value #>> '{}') ~ '^[0-9]+$')));
+                      OR (jsonb_typeof(value) = 'string' AND (value #>> '{}') ~ '^[0-9]+$')))
+UNION ALL
+SELECT 'durcissement 4 : anon et authenticated sans TRUNCATE sur platform_settings',
+       NOT has_table_privilege('anon', 'public.platform_settings', 'TRUNCATE')
+       AND NOT has_table_privilege('authenticated', 'public.platform_settings', 'TRUNCATE')
+UNION ALL
+SELECT 'durcissement 4 : PUBLIC sans TRUNCATE sur platform_settings',
+       NOT EXISTS (SELECT 1 FROM pg_class c, aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+                   WHERE c.oid = 'public.platform_settings'::regclass
+                     AND a.grantee = 0 AND a.privilege_type = 'TRUNCATE')
+UNION ALL
+SELECT 'durcissement 4 : trigger BEFORE TRUNCATE FOR EACH STATEMENT sur platform_settings',
+       EXISTS (SELECT 1 FROM pg_trigger t
+               WHERE t.tgname = 'trg_zero_loss_guard_settings_no_truncate'
+                 AND t.tgrelid = 'public.platform_settings'::regclass
+                 AND t.tgenabled = 'O'
+                 AND pg_get_triggerdef(t.oid) = 'CREATE TRIGGER trg_zero_loss_guard_settings_no_truncate BEFORE TRUNCATE ON public.platform_settings FOR EACH STATEMENT EXECUTE FUNCTION zero_loss_guard_settings_no_truncate()')
+UNION ALL
+SELECT 'durcissement 4 : fonction anti-TRUNCATE SECURITY DEFINER, search_path public, pg_temp, fermée à anon / authenticated',
+       EXISTS (SELECT 1 FROM pg_proc p
+               WHERE p.oid = to_regprocedure('public.zero_loss_guard_settings_no_truncate()')
+                 AND p.prosecdef AND p.proconfig = ARRAY['search_path=public, pg_temp'])
+       AND NOT has_function_privilege('anon', 'public.zero_loss_guard_settings_no_truncate()', 'EXECUTE')
+       AND NOT has_function_privilege('authenticated', 'public.zero_loss_guard_settings_no_truncate()', 'EXECUTE');
