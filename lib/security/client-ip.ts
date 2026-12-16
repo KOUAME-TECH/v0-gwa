@@ -39,3 +39,22 @@ export function resolveClientIpOrNull(headers: HeaderGetter): string | null {
   const ip = resolveClientIp(headers)
   return ip === "unknown" ? null : ip
 }
+
+/**
+ * IP du client pour les plafonds par IP de l'OTP e-mail (QA PR #89 @52b0070).
+ * Les en-têtes x-real-ip et x-forwarded-for ne sont fiables que si un proxy de confiance les réécrit :
+ *  - sur Vercel (VERCEL=1 ou VERCEL_ENV défini) : règle habituelle (x-vercel-forwarded-for, x-real-ip, dernière entrée XFF) ;
+ *  - derrière un proxy de confiance déclaré (TRUSTED_PROXY_HEADERS=true) : même règle ;
+ *  - sinon : aucune IP fiable → un seul seau commun « untrusted ». Les plafonds restent appliqués, sans
+ *    qu'un client puisse les contourner en faisant tourner un en-tête.
+ */
+export function trustedProxyHeaders(): boolean {
+  if (process.env.VERCEL === "1" || process.env.VERCEL_ENV) return true
+  return process.env.TRUSTED_PROXY_HEADERS === "true"
+}
+
+export const UNTRUSTED_CLIENT_IP = "untrusted"
+
+export function resolveRateLimitClientIp(headers: HeaderGetter): string {
+  return trustedProxyHeaders() ? resolveClientIp(headers) : UNTRUSTED_CLIENT_IP
+}

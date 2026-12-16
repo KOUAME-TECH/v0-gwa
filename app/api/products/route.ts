@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { createClient } from "@/lib/supabase/server"
+import { assertMemberCanWrite } from "@/lib/auth/member-guard"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { sanitizeForQuery, sanitizePlainText } from "@/lib/security/validation"
@@ -115,6 +116,8 @@ export async function POST(request: NextRequest) {
     if (!user) {
       return NextResponse.json({ error: "Non authentifié" }, { status: 401 })
     }
+    const memberBlock = await assertMemberCanWrite(user.id)
+    if (memberBlock) return memberBlock
 
     const body = await request.json()
     if (

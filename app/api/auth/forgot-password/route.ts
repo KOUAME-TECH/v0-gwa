@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { createClient } from "@/lib/supabase/server"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
+import { siteOrigin } from "@/lib/auth/email-otp-server"
 
 /**
  * POST /api/auth/forgot-password
@@ -8,21 +9,6 @@ import { checkRateLimit } from "@/lib/security/rate-limiter"
  * Rate-limité (PASSWORD_RESET) + anti-énumération :
  * réponse succès identique que le compte existe ou non.
  */
-function safeOrigin(request: Request): string {
-  const origin = request.headers.get("origin")
-  if (origin) {
-    try {
-      const u = new URL(origin)
-      if (u.protocol === "https:" || u.hostname === "localhost") {
-        return u.origin
-      }
-    } catch {
-      /* fall through */
-    }
-  }
-  return new URL(request.url).origin
-}
-
 export async function POST(request: Request) {
   try {
     const body = await request.json().catch(() => ({}))
@@ -48,7 +34,7 @@ export async function POST(request: Request) {
       )
     }
 
-    const origin = safeOrigin(request)
+    const origin = siteOrigin()
     const redirectTo = `${origin}/auth/callback?next=${encodeURIComponent("/auth/reset-password")}`
 
     const supabase = await createClient()

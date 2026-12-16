@@ -1,5 +1,6 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { requireUser } from "@/lib/auth/require-admin"
+import { assertMemberCanWrite } from "@/lib/auth/member-guard"
 import { createAdminClient } from "@/lib/supabase/admin"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { mapPaymentMethodToNetwork } from "@/lib/payment/networks"
@@ -50,6 +51,10 @@ export async function POST(request: NextRequest) {
     if (!user) {
       return NextResponse.json({ error: error || "Non authentifié" }, { status: 401 })
     }
+
+    // Profil supprimé ou suspendu : aucun retrait (PR #90, QA P1), même avec un jeton encore valide.
+    const memberBlock = await assertMemberCanWrite(user.id)
+    if (memberBlock) return memberBlock
 
     const body = await request.json().catch(() => ({}))
     const amount = Math.round(Number(body?.amount_fcfa ?? body?.amount))

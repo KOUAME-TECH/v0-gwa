@@ -52,14 +52,19 @@
     "follow-redirects": "1.16.3",
     "joi": "18.3.2",
     "lodash": "4.18.1",
-    "ws": "8.21.0",
-    "fast-uri": "3.1.8",
+    "ws": "8.23.1",
+    "minimatch": "11.0.11",
+    "glob": "14.0.8",
+    "fast-uri": "3.1.9",
     "postcss": "^8.5.31",
     "nanoid": "3.3.18",
     "browserslist": "4.28.7",
     "sharp": "^0.35.5",
     "source-map-js": "1.2.2",
-    "body-parser": "2.4.0"
+    "body-parser": "2.4.0",
+    "css-what": "^8.1.0",
+    "semver@6": "6.3.2",
+    "semver@7": "7.8.6"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0",

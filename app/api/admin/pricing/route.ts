@@ -11,6 +11,7 @@ const PLATFORM_PRICING_KEYS = [
   "buyer_service_fee_fixed",
   "franchise_surplus_rate",
   "franchise_surplus_mode",
+  "payout_fee_cost",
 ] as const
 
 const PLAN_FIELDS = [
@@ -75,6 +76,8 @@ export async function GET() {
       settings: settings.data,
       audit: audit.data ?? [],
       platform: { ...platformPricingFromRows(platformRows.data), ...(grid ? { grid } : {}) },
+      // Simulation zéro perte réservée au super_admin (UX ; le calcul reste côté navigateur, aucun effet sur les prix).
+      can_simulate_zero_loss: gate.role ? isSuperAdmin(gate.role.role) : false,
       param_audit: paramAudit?.error ? [] : (paramAudit?.data ?? []),
     })
   } catch (err) {

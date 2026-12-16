@@ -6,6 +6,7 @@ import { getGeniusPayPayment } from "@/lib/payment/geniuspay"
 import {
   isGeniusPayPaymentForOrder,
   isGeniusPaySuccessStatus,
+  parseGeniusPayPayment,
 } from "@/lib/payment/geniuspay-validation"
 
 type Ctx = { params: Promise<{ id: string }> }
@@ -40,16 +41,10 @@ export async function POST(_request: NextRequest, context: Ctx) {
     if (order.buyer_id !== user.id) {
       return NextResponse.json({ error: "Accès refusé" }, { status: 403 })
     }
-    if (order.payment_status === "paid") {
-      const admin = createAdminClient()
-      const now = new Date().toISOString()
-      const { error: escrowError } = await admin
-        .from("escrow_transactions")
-        .update({ status: "held", paid_at: now })
-        .eq("order_id", id)
-        .eq("tranche_numero", 1)
-        .eq("status", "pending")
-      if (escrowError) throw escrowError
+    if (
+      order.payment_status === "paid" &&
+      (order.payment_method !== "geniuspay" || !order.payment_reference)
+    ) {
       return NextResponse.json({ status: "paid" })
     }
     if (order.payment_method !== "geniuspay" || !order.payment_reference) {
@@ -64,13 +59,13 @@ export async function POST(_request: NextRequest, context: Ctx) {
       )
     }
 
-    const payment = result.data
-    if (!payment.reference || !payment.currency || !payment.status || payment.amount == null) {
+    const payment = parseGeniusPayPayment(result.data)
+    if (!payment) {
       return NextResponse.json({ error: "Réponse GeniusPay invalide" }, { status: 502 })
     }
     if (
       !isGeniusPayPaymentForOrder(
-        payment as unknown as Parameters<typeof isGeniusPayPaymentForOrder>[0],
+        payment,
         {
         id: order.id,
         userId: order.buyer_id,
@@ -86,12 +81,21 @@ export async function POST(_request: NextRequest, context: Ctx) {
     }
 
     if (payment.status === "failed" || payment.status === "cancelled") {
+      if (order.payment_status === "paid") {
+        return NextResponse.json(
+          {
+            error: "Statut GeniusPay incompatible avec la commande payée",
+            code: "PAYMENT_STATE_MISMATCH",
+          },
+          { status: 409 },
+        )
+      }
       const admin = createAdminClient()
       const { data: failed, error: failureError } = await admin
         .from("orders")
         .update({ payment_status: "failed", updated_at: new Date().toISOString() })
         .eq("id", id)
-        .eq("payment_status", "processing")
+        .in("payment_status", ["pending", "processing"])
         .eq("payment_reference", payment.reference)
         .select("id")
         .maybeSingle()
@@ -104,41 +108,31 @@ export async function POST(_request: NextRequest, context: Ctx) {
     }
 
     const admin = createAdminClient()
-    const now = new Date().toISOString()
-    const { data: updated, error: updateError } = await admin
-      .from("orders")
-      .update({
-        payment_status: "paid",
-        escrow_status: "held",
-        status: "confirmed",
-        updated_at: now,
-      })
-      .eq("id", id)
-      .in("payment_status", ["processing", "failed"])
-      .eq("payment_method", "geniuspay")
-      .eq("payment_reference", payment.reference)
-      .select("id")
-      .maybeSingle()
-    if (updateError) throw updateError
-
-    if (updated) {
-      const { error: escrowError } = await admin
-        .from("escrow_transactions")
-        .update({ status: "held", paid_at: now })
-        .eq("order_id", id)
-        .eq("tranche_numero", 1)
-        .eq("status", "pending")
-      if (escrowError) throw escrowError
-
-      await admin.from("order_audit_log").insert({
-        order_id: id,
-        performed_by: user.id,
-        action: "geniuspay_payment_verified",
-        new_value: "held",
-        notes: `GeniusPay ${payment.reference}; ${payment.amount} XOF`,
-      })
+    const { data: settlement, error: settlementError } = await admin.rpc(
+      "gwa_settle_geniuspay_payment",
+      { p_order_id: id, p_reference: payment.reference },
+    )
+    if (settlementError) {
+      console.error("[api/orders/verify-payment] settlement", settlementError.message)
+      return NextResponse.json(
+        {
+          error: "Le paiement a été vérifié mais son enregistrement est en attente de reprise.",
+          code: "SETTLEMENT_PENDING",
+        },
+        { status: 503 },
+      )
     }
-    return NextResponse.json({ status: "paid" })
+    if (!settlement || typeof settlement !== "object" || settlement.ok !== true) {
+      console.error("[api/orders/verify-payment] invalid settlement response", settlement)
+      return NextResponse.json(
+        {
+          error: "Le paiement a été vérifié mais son enregistrement doit être réconcilié.",
+          code: "SETTLEMENT_PENDING",
+        },
+        { status: 503 },
+      )
+    }
+    return NextResponse.json({ status: "paid", repaired: settlement.repaired === true })
   } catch (err) {
     console.error("[api/orders/verify-payment]", err)
     return NextResponse.json({ error: "Erreur serveur" }, { status: 500 })

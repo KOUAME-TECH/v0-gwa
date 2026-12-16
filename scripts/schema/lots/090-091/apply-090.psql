@@ -1,0 +1,4 @@
+-- Fenêtre, étape A : 090 SEULE (une transaction), puis verify (attendu : ligne 1 = 0, ligne 2 = 15, ligne 3 = 6 ; RPC encore absente).
+\set ON_ERROR_STOP on
+\ir ../../090_write_lockdown_admin_audit_factoring.sql
+\ir verify.sql

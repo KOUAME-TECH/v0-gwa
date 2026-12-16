@@ -91,6 +91,15 @@ export type AdminAction =
   | "grant_support"
   | "grant_admin"
   | "revoke_admin"
+  // Suppression des faux profils (093, drapeau profile_deletion).
+  // Initiateur : super_admin | support. Approbateur : super_admin | finance_admin.
+  | "mark_fake_profile"
+  | "soft_delete_profile"
+  | "request_hard_delete"
+  | "approve_hard_delete"
+  | "reject_hard_delete"
+  | "manage_deletion_hold"
+  | "restore_profile"
 
 /** Bascule des feature flags : super_admin et admin uniquement. */
 export function canToggleFeatureFlags(role: AdminRole): boolean {
@@ -98,7 +107,7 @@ export function canToggleFeatureFlags(role: AdminRole): boolean {
 }
 
 /** Drapeaux réglementés (wallet = agrément BCEAO) : super_admin uniquement. */
-export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = ["wallet", "internal_wallet"]
+export const SUPER_ADMIN_ONLY_FLAGS: readonly string[] = ["wallet", "internal_wallet", "profile_deletion"]
 
 export function canToggleFeatureFlag(role: AdminRole, flag: string): boolean {
   if (!canToggleFeatureFlags(role)) return false
@@ -139,8 +148,17 @@ const ROLE_ACTIONS: Record<AdminRole, AdminAction[]> = {
     "grant_support",
     "grant_admin",
     "revoke_admin",
+    "mark_fake_profile",
+    "soft_delete_profile",
+    "request_hard_delete",
+    "approve_hard_delete",
+    "reject_hard_delete",
+    "manage_deletion_hold",
+    "restore_profile",
   ],
-  finance_admin: ["export_orders"],
+  // finance_admin approuve ou refuse les purges ; il n'administre pas les
+  // utilisateurs (pas de section users, pas d'initiation).
+  finance_admin: ["export_orders", "approve_hard_delete", "reject_hard_delete"],
   admin: [
     "verify",
     "unverify",
@@ -167,6 +185,10 @@ const ROLE_ACTIONS: Record<AdminRole, AdminAction[]> = {
     "factoring_reject",
     "export_users",
     "export_orders",
+    "mark_fake_profile",
+    "soft_delete_profile",
+    "request_hard_delete",
+    "restore_profile",
   ],
   moderator: ["export_products"],
 }
@@ -202,6 +224,47 @@ export function canPerformAdminAction(role: AdminRole, action: AdminAction): boo
 
 export function isSuperAdmin(role: AdminRole): boolean {
   return role === "super_admin"
+}
+
+/**
+ * Sections dont la matrice est aussi appliquée par le proxy (pages /admin/<s>
+ * et API /api/admin/<s>), en plus du contrôle des route handlers.
+ */
+export const PROXY_ENFORCED_SECTIONS: readonly AdminSection[] = ["users"]
+
+/** Section protégée par le proxy pour ce chemin (/admin/users…, /api/admin/users…), sinon null. */
+export function proxyEnforcedSection(pathname: string): AdminSection | null {
+  for (const section of PROXY_ENFORCED_SECTIONS) {
+    const item = ADMIN_NAV.find((n) => n.section === section)
+    if (!item) continue
+    const api = item.href.replace(/^\/admin/, "/api/admin")
+    for (const base of [item.href, api]) {
+      if (pathname === base || pathname.startsWith(`${base}/`)) return section
+    }
+  }
+  return null
+}
+
+/**
+ * Chemins réservés à une ACTION précise en plus de leur section (QA P2 : /admin/profile-deletions
+ * relève de « dashboard », moderator et support la voyaient vide). Appliqué par le proxy (pages et
+ * API) et par le layout admin (redirection, lien masqué).
+ */
+export const ACTION_GATED_ADMIN_PATHS: readonly { base: string; action: AdminAction }[] = [
+  { base: "/admin/profile-deletions", action: "approve_hard_delete" },
+  { base: "/api/admin/profile-deletion-requests", action: "approve_hard_delete" },
+]
+
+export function requiredActionForPath(pathname: string): AdminAction | null {
+  const hit = ACTION_GATED_ADMIN_PATHS.find((p) => pathname === p.base || pathname.startsWith(`${p.base}/`))
+  return hit?.action ?? null
+}
+
+/** Section du chemin ET, le cas échéant, action exigée par ce chemin. */
+export function canAccessAdminPath(role: AdminRole, pathname: string): boolean {
+  if (!canAccessSection(role, sectionFromPath(pathname))) return false
+  const action = requiredActionForPath(pathname)
+  return action ? canPerformAdminAction(role, action) : true
 }
 
 /** Section déduite d'un pathname /admin/... */
