@@ -142,3 +142,68 @@ donc le contrôle d'ancêtre l'accepte sans modification.
 
 L'ancien `.github/workflows/vercel-production.yml` est supprimé par cette PR (récupérable dans
 l'historique git) : il n'existe plus d'autre chemin de déploiement production par Actions.
+
+## Couper le redéploiement automatique de la production par l'intégration Git (proposition, non activée)
+
+**Constat (Coordinator, 16/12/2026)** : contrairement à ce que supposait la PR #91 (section « Pourquoi »),
+l'intégration Git de Vercel redéploie la production à chaque merge sur `main`. Le 16/12, `main` 4d350e6 a été
+déployé en prod à 14:20 (Abidjan) par `vercel[bot]`, sans passer par le workflow manuel. Le workflow
+`deploy-vercel-prod.yml` ne suffit donc pas à maîtriser ce qui part en prod.
+
+**Rien n'est activé par cette PR** : `vercel.json` n'est pas modifié et aucun réglage Vercel n'est changé.
+Les options ci-dessous sont à décider par le Coordinator (et Yao si un réglage projet doit changer).
+
+### Option A — `vercel.json` : désactiver les déploiements Git de `main`
+
+Ajouter dans `vercel.json` (en gardant les clés existantes : `framework`, `installCommand`, `regions`, `headers`) :
+
+```json
+{
+  "git": {
+    "deploymentEnabled": {
+      "main": false
+    }
+  }
+}
+```
+
+- `main` : plus aucun déploiement créé par l'intégration Git lors d'un push/merge sur `main`.
+- Les autres branches (PR) ne sont pas citées, donc leurs previews continuent (valeur par défaut : activé).
+- Effet dès le merge du commit qui ajoute la clé, puisque Vercel lit le `vercel.json` du commit poussé.
+  La production ne serait alors déployée que par le workflow manuel (CLI) ou par « Promote »/« Redeploy » dans Vercel.
+- Variante liste blanche : `"deploymentEnabled": { "*": false, "preview-*": true }` n'autorise que les branches
+  nommées `preview-*` ; inutile ici si seules les previews de PR doivent rester.
+
+### Option B — `vercel.json` : `ignoreCommand` qui ignore `main`
+
+```json
+{
+  "ignoreCommand": "if [ \"$VERCEL_ENV\" = \"production\" ]; then exit 0; else exit 1; fi"
+}
+```
+
+- Convention Vercel : code de sortie `0` = build ignoré (déploiement annulé), `1` = build effectué.
+- En production (`VERCEL_ENV=production`, donc `main`), le build est ignoré ; en preview (`VERCEL_ENV=preview`),
+  il continue. Équivalent par branche : `[ \"$VERCEL_GIT_COMMIT_REF\" = \"main\" ]`.
+- Le déploiement apparaît alors comme « Ignored » / « Canceled » dans Vercel.
+- Même remarque : prend effet dès le merge.
+
+### Option C — réglage projet « Ignored Build Step » (sans fichier)
+
+Dans Vercel : Project → Settings → Git → **Ignored Build Step**. On y choisit un comportement prédéfini ou une
+commande personnalisée, par exemple `if [ "$VERCEL_ENV" = "production" ]; then exit 0; else exit 1; fi`
+(même convention : `0` ignore, `1` construit). Avantage : rien dans le repo, réversible dans le dashboard.
+Inconvénient : réglage invisible dans le code, à tracer dans ce document s'il est activé.
+
+Autre réglage projet possible : Settings → Git → branche de production, ou déconnecter l'intégration Git ;
+plus radical, déconseillé sans décision explicite.
+
+### Points à vérifier avant activation
+
+1. Le déploiement CLI du workflow (`vercel pull --environment=production` puis `vercel build --prod` sur le runner)
+   ne doit pas être bloqué par l'option retenue. `git.deploymentEnabled` ne concerne que l'intégration Git ;
+   `ignoreCommand` est exécuté par Vercel au moment du build, y compris potentiellement pour un build CLI :
+   à tester sur un déploiement de preview avant de compter dessus pour un retour arrière.
+2. Vérifier après activation qu'un merge sur `main` ne crée plus de déploiement Production, et qu'une PR crée
+   toujours sa preview.
+3. Si `main` n'est plus déployé automatiquement, chaque mise en prod passe par le workflow manuel et ses garde-fous.
