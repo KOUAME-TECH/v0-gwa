@@ -54,6 +54,21 @@ vi.mock("@/lib/supabase/server", () => ({
   }),
 }))
 
+// Client sans cookies (P1-C) : même GoTrue simulé que le client SSR, sans aucune écriture de cookie.
+vi.mock("@/lib/supabase/no-cookie-client", () => ({
+  createNoCookieClient: () => ({
+    auth: {
+      verifyOtp: async (args: { email: string; token: string; type: string }) => {
+        state.verifyCalls.push(args)
+        if (state.verifyError) return { data: { user: null }, error: state.verifyError }
+        return args.token === state.goodCode && state.issued.has(args.email)
+          ? { data: { user: { id: "u1" }, session: {} }, error: null }
+          : { data: { user: null }, error: { name: "AuthApiError", message: "Token has expired or is invalid", status: 403 } }
+      },
+    },
+  }),
+}))
+
 let seq = 0
 const uniq = () => `${Date.now().toString(36)}${(seq++).toString(36)}`
 const newEmail = () => `user-${uniq()}@example.com`
@@ -616,4 +631,72 @@ describe("IP client pour les plafonds OTP e-mail (P2)", () => {
     vi.stubEnv("TRUSTED_PROXY_HEADERS", "true")
     expect(resolveRateLimitClientIp(h)).toBe("198.51.100.7")
   })
+})
+
+describe("points non revérifiés par QA @e7d951c (P1-C non concerné)", () => {
+  const clearProxy = () => {
+    vi.stubEnv("VERCEL", "")
+    vi.stubEnv("VERCEL_ENV", "")
+  }
+
+  it("TRUSTED_PROXY_HEADERS=true hors Vercel : plafond verify par IP (30 puis 429), une autre IP n'est pas touchée", async () => {
+    clearProxy()
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "true")
+    const a = newIp()
+    for (let i = 0; i < 30; i++) expect((await verify({ email: newEmail(), code: "111111" }, a)).status).toBe(400)
+    const blocked = await verify({ email: newEmail(), code: "111111" }, a)
+    expect(blocked.status).toBe(429)
+    expect((await verify({ email: newEmail(), code: "111111" }, newIp())).status).toBe(400)
+  }, 30000)
+
+  it("TRUSTED_PROXY_HEADERS=true hors Vercel : des IP tournantes ne partagent pas le seau verify", async () => {
+    clearProxy()
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "true")
+    for (let i = 0; i < 35; i++) expect((await verify({ email: newEmail(), code: "111111" }, `198.51.100.${i + 1}`)).status).toBe(400)
+  }, 30000)
+
+  it("VERCEL=1 : plafond verify par IP via x-vercel-forwarded-for, malgré x-real-ip et XFF tournants ; autre IP Vercel libre", async () => {
+    vi.stubEnv("VERCEL", "1")
+    const { POST } = await import("@/app/api/auth/email-otp/verify/route")
+    const hit = async (vercelIp: string, i: number) => {
+      const res = await POST(
+        new Request("https://mygwa.org/api/auth/email-otp/verify", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-vercel-forwarded-for": vercelIp,
+            "x-real-ip": `203.0.113.${i + 1}`,
+            "x-forwarded-for": `192.0.2.${i + 1}`,
+          },
+          body: JSON.stringify({ email: newEmail(), code: "111111" }),
+        }),
+      )
+      return res.status
+    }
+    const fixed = newIp()
+    const st: number[] = []
+    for (let i = 0; i < 31; i++) st.push(await hit(fixed, i))
+    expect(st.slice(0, 30).every((s) => s === 400)).toBe(true)
+    expect(st[30]).toBe(429)
+    expect(await hit(newIp(), 99)).toBe(400)
+  }, 30000)
+
+  it("VERCEL=1 sans x-vercel-forwarded-for : x-real-ip fixe, XFF tournant → 31e vérification = 429", async () => {
+    vi.stubEnv("VERCEL", "1")
+    const { POST } = await import("@/app/api/auth/email-otp/verify/route")
+    const real = newIp()
+    const st: number[] = []
+    for (let i = 0; i < 31; i++) {
+      const res = await POST(
+        new Request("https://mygwa.org/api/auth/email-otp/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-vercel-forwarded-for": "", "x-real-ip": real, "x-forwarded-for": `192.0.2.${i + 1}` },
+          body: JSON.stringify({ email: newEmail(), code: "111111" }),
+        }),
+      )
+      st.push(res.status)
+    }
+    expect(st.slice(0, 30).every((s) => s === 400)).toBe(true)
+    expect(st[30]).toBe(429)
+  }, 30000)
 })

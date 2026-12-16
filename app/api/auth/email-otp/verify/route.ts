@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { createClient } from "@/lib/supabase/server"
+import { createNoCookieClient } from "@/lib/supabase/no-cookie-client"
 import { rateLimit } from "@/lib/security/rate-limiter"
 import { resolveRateLimitClientIp } from "@/lib/security/client-ip"
 import { clearEmailOtpIssued, emailOtpStorageReady, getEmailOtpIssuedAt } from "@/lib/auth/email-otp-state"
@@ -87,7 +88,9 @@ async function POST_IMPL(request: Request) {
 
     // GoTrue est appelé dans TOUS les cas (même travail, même latence). Sans marqueur valide, un jeton
     // factice est utilisé et le résultat est ignoré : toujours la réponse « code invalide ».
-    const supabase = await createClient()
+    // P1-C : sans marqueur valide, l'appel factice passe par un client sans cookies : même si GoTrue
+    // acceptait le jeton factice, aucune session ne peut être posée sur la réponse 400.
+    const supabase = markerValid ? await createClient() : createNoCookieClient()
     const result = await supabase.auth
       .verifyOtp({ email, token: markerValid ? code : DUMMY_TOKEN, type: "email" })
       .catch((err: unknown) => ({
