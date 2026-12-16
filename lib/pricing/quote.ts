@@ -82,7 +82,7 @@ export type QuoteOptions = {
   /**
    * Garde-fou zéro perte (opt-in, éteint par défaut). Frais lus de la configuration
    * (pricing_settings, platform_settings), jamais codés. Sans effet sur les commandes réelles
-   * (tarifées par gwa_quote_pricing) tant qu'une migration SQL 094 n'existe pas.
+   * (tarifées par gwa_quote_pricing) tant que la migration 094 (trigger BEFORE INSERT, drapeau zero_loss_guard) n'est pas appliquée et activée.
    */
   zeroLoss?: ZeroLossOptions | null
   /**
@@ -193,7 +193,13 @@ export function simulateMargin(
   const quote = quotePricing(plan, productPrice, options)
   const aggregatorFee = roundFcfa(quote.total_amount * aggregator.rate + aggregator.fixed)
   const rawPayout = options?.payoutFeeCost
-  const payout = typeof rawPayout === "number" && Number.isFinite(rawPayout) && rawPayout >= 0 ? roundFcfa(rawPayout) : null
+  // Payout explicite, sinon celui du garde-fou zéro perte actif (évite de fournir deux fois le même coût).
+  const payout =
+    typeof rawPayout === "number" && Number.isFinite(rawPayout) && rawPayout >= 0
+      ? roundFcfa(rawPayout)
+      : quote.zero_loss_adjustment
+        ? quote.zero_loss_adjustment.payout_fee
+        : null
   const gwaNetMargin = quote.seller_commission + quote.buyer_service_fee - aggregatorFee - (payout ?? 0)
   return {
     ...quote,

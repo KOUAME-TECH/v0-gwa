@@ -184,7 +184,11 @@ export function MarginSimulatorTables({
                     </td>
                     {platform.zeroLoss?.enabled ? (
                       <td className="px-3 py-2 text-xs" data-testid="zero-loss-adjustment">
-                        {row.zero_loss_adjustment?.applied
+                        {row.zero_loss_adjustment?.infeasible ? (
+                          <span className="font-semibold text-red-700" data-testid="zero-loss-infeasible">
+                            irréalisable : minimum {money(row.zero_loss_adjustment.min_commission)} F &gt; prix (commande refusée par la 094)
+                          </span>
+                        ) : row.zero_loss_adjustment?.applied
                           ? `+${money(row.zero_loss_adjustment.raised_by)} (min ${money(row.zero_loss_adjustment.min_commission)})`
                           : "aucun ajustement"}
                       </td>

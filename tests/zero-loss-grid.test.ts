@@ -111,6 +111,14 @@ describe("garde-fou zéro perte activé, frais du scénario", () => {
         const base = quotePricing(plan, price, opts)
         const q = quotePricing(plan, price, { ...opts, zeroLoss: fees })
         const margin = q.seller_commission + q.buyer_service_fee - payinFee(q.product_price, q.buyer_service_fee, fees) - 300
+        const adj = q.zero_loss_adjustment!
+        // Irréalisable (minimum > prix) : signalé, commission non relevée, jamais de net vendeur négatif.
+        expect(adj.infeasible).toBe(adj.min_commission > q.product_price)
+        if (adj.infeasible) {
+          expect(q.seller_commission).toBe(base.seller_commission)
+          expect(q.seller_net_amount).toBeGreaterThanOrEqual(0)
+          continue
+        }
         expect(margin).toBeGreaterThanOrEqual(0)
         expect(q.seller_commission).toBeGreaterThanOrEqual(base.seller_commission)
         expect(q.zero_loss_adjustment?.applied === (q.seller_commission > base.seller_commission)).toBe(true)
@@ -162,5 +170,34 @@ describe("simulateur admin", () => {
   it("evaluateZeroLoss : marge déjà positive inchangée", () => {
     expect(evaluateZeroLoss({ price: 30_000, commission: 2_700, buyerFee: 250 }, { aggregatorRate: 0.03, aggregatorFixed: 100, payoutFeeCost: 300 }))
       .toMatchObject({ applied: false, margin_before: 1_642, margin_after: 1_642, raised_by: 0 })
+  })
+})
+
+describe("385 devis de référence (calc/zero-perte-legacy-385) : devis irréalisables", () => {
+  // 6 offres + 5 vendeurs de la grille 089 (s1→Graine, s2→Coopérative, s3→Récolte, s4→Union, s5→Fédération).
+  const SLOTS = [PLANS.FREE, PLANS.STARTER, PLANS.PRO, PLANS.COOP_START, PLANS.COOP_PRO, PLANS.COOP_ENTERPRISE,
+    PLANS.FREE, PLANS.COOP_START, PLANS.PRO, PLANS.COOP_PRO, PLANS.COOP_ENTERPRISE]
+  const PROD_FEES = { enabled: true, aggregatorRate: 0.03, aggregatorFixed: 100, payoutFeeCost: 300 }
+
+  it("prod (3 % + 100 F, payout 300 F) : 22 devis sur 385 irréalisables (paniers 0 F et 1 F), jamais de net vendeur négatif", () => {
+    const flagged: string[] = []
+    let total = 0
+    for (const plan of SLOTS) for (const price of PRICES) {
+      total++
+      const q = quotePricing(plan, price, { ...LEGACY_OPTS, zeroLoss: PROD_FEES })
+      expect(q.seller_net_amount).toBeGreaterThanOrEqual(0)
+      if (q.zero_loss_adjustment?.infeasible) flagged.push(`${plan.code}@${price}`)
+    }
+    expect(total).toBe(385)
+    expect(flagged).toHaveLength(22)
+    expect(new Set(flagged.map((f) => f.split("@")[1]))).toEqual(new Set(["0", "1"]))
+  })
+
+  it("payout dans le quota (0 F) : aucun devis irréalisable", () => {
+    let n = 0
+    for (const plan of SLOTS) for (const price of PRICES) {
+      if (quotePricing(plan, price, { ...LEGACY_OPTS, zeroLoss: { ...PROD_FEES, payoutFeeCost: 0 } }).zero_loss_adjustment?.infeasible) n++
+    }
+    expect(n).toBe(0)
   })
 })

@@ -5,7 +5,9 @@
  *   marge = commission vendeur + frais acheteur − frais pay-in − frais payout
  *   pay-in = ROUND((prix + frais acheteur) × taux agrégateur + fixe agrégateur)
  * Si la marge du devis est négative, la commission est relevée du minimum nécessaire
- * pour que la marge soit exactement 0.
+ * pour que la marge soit exactement 0. Si ce minimum dépasse le prix (petit panier), le devis est
+ * « irréalisable » : la commission n'est PAS relevée (le vendeur recevrait un montant négatif),
+ * infeasible = true est signalé ; la migration 094 refuse ces commandes (zero_loss_infeasible).
  *
  * AUCUNE valeur de frais n'est codée ici : taux et fixe viennent de pricing_settings
  * (aggregator_rate / aggregator_fixed), le payout de platform_settings.payout_fee_cost,
@@ -13,7 +15,9 @@
  *
  * LIMITE : les commandes réelles sont tarifées par la fonction SQL gwa_quote_pricing
  * (trigger orders). Ce module ne protège donc aucune commande tant qu'une migration SQL
- * équivalente (094) n'existe pas. Il sert au simulateur admin et à la spécification.
+ * équivalente (094, trigger BEFORE INSERT sur orders, drapeau éteint) n'est pas appliquée et activée.
+ * Différence connue : la 094 calcule le payout avec gwa_payout_fee (quota payout_included de l'offre) ;
+ * ce module prend payoutFeeCost tel quel (cas « hors quota »).
  */
 
 export type ZeroLossFees = {
@@ -31,6 +35,8 @@ export type ZeroLossOptions = ZeroLossFees & { enabled: boolean }
 export type ZeroLossAdjustment = {
   /** true si la commission a été relevée. */
   applied: boolean
+  /** true si la commission minimale dépasse le prix : devis irréalisable sans perte (non relevé ; refusé par la 094). */
+  infeasible: boolean
   commission_before: number
   commission_after: number
   /** Relèvement en FCFA (0 si non appliqué). */
@@ -77,9 +83,11 @@ export function evaluateZeroLoss(
   const payout = int(fees.payoutFeeCost)
   const before = int(input.commission)
   const min = minCommissionForZeroLoss(input.price, input.buyerFee, fees)
-  const after = Math.max(before, min)
+  const infeasible = min > int(input.price)
+  const after = infeasible ? before : Math.max(before, min)
   return {
     applied: after > before,
+    infeasible,
     commission_before: before,
     commission_after: after,
     raised_by: after - before,
