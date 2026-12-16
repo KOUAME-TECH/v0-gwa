@@ -55,6 +55,11 @@
 --     aux mêmes rôles de confiance que la garde du drapeau (postgres, service_role, supabase_admin, SQL
 --     direct). Les droits TRUNCATE d'origine (et le commentaire éventuel de la table) sont mémorisés une
 --     seule fois dans le commentaire de table, pour que le rollback les restaure exactement.
+--     Compatibilité 095 (#99) : le rollback ne rend ces droits que si 095 n'est pas appliquée. Détection :
+--     sans marqueur : privilèges par défaut de postgres sur les tables de public présents et sans TRUNCATE
+--     pour PUBLIC, anon et authenticated ; ou, sans tels défauts, aucune autre relation de public avec
+--     TRUNCATE pour anon ou authenticated (détail dans le rollback).
+--     4d : trigger AFTER TRUNCATE qui trace dans pricing_param_audit tout TRUNCATE réussi.
 
 BEGIN;
 
@@ -181,15 +186,23 @@ DECLARE
   c_mark constant text := '[094 truncate_acl ';
   v_comment text := obj_description('public.platform_settings'::regclass, 'pg_class');
   v_acl jsonb;
+  v_others boolean;
 BEGIN
   IF v_comment IS NULL OR position(c_mark in v_comment) = 0 THEN
     SELECT COALESCE(jsonb_agg(DISTINCT g.grantee ORDER BY g.grantee), '[]'::jsonb) INTO v_acl
     FROM information_schema.role_table_grants g
     WHERE g.table_schema = 'public' AND g.table_name = 'platform_settings' AND g.privilege_type = 'TRUNCATE'
       AND g.grantee IN ('PUBLIC', 'anon', 'authenticated');
+    -- Une autre relation de public accorde-t-elle encore TRUNCATE à anon/authenticated ? (lu par le rollback
+    -- pour détecter 095 quand il n'y a pas de privilèges par défaut sur les tables)
+    SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                     AND c.oid <> 'public.platform_settings'::regclass
+                     AND (has_table_privilege('anon', c.oid, 'TRUNCATE')
+                          OR has_table_privilege('authenticated', c.oid, 'TRUNCATE'))) INTO v_others;
     EXECUTE format('COMMENT ON TABLE public.platform_settings IS %L',
       COALESCE(v_comment || E'\n', '') || c_mark
-      || jsonb_build_object('grantees', v_acl, 'comment', v_comment)::text || ']');
+      || jsonb_build_object('grantees', v_acl, 'comment', v_comment, 'others_truncate', v_others)::text || ']');
   END IF;
 END
 $do$;
@@ -224,6 +237,67 @@ DROP TRIGGER IF EXISTS trg_zero_loss_guard_settings_no_truncate ON public.platfo
 CREATE TRIGGER trg_zero_loss_guard_settings_no_truncate
   BEFORE TRUNCATE ON public.platform_settings
   FOR EACH STATEMENT EXECUTE FUNCTION public.zero_loss_guard_settings_no_truncate();
+
+-- 4d. Trace d'un TRUNCATE réussi (rôles de confiance : service_role, postgres) dans pricing_param_audit.
+--     pricing_param_audit.action n'accepte que INSERT, UPDATE, DELETE (089) : la contrainte est élargie à
+--     'TRUNCATE' (même nom de contrainte conservé). Le rollback la rétablit si aucune ligne TRUNCATE n'existe.
+DO $do$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT c.conname
+    FROM pg_constraint c
+    WHERE c.conrelid = 'public.pricing_param_audit'::regclass AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) LIKE '%action%'
+      AND pg_get_constraintdef(c.oid) NOT LIKE '%TRUNCATE%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.pricing_param_audit DROP CONSTRAINT %I', r.conname);
+    EXECUTE format('ALTER TABLE public.pricing_param_audit ADD CONSTRAINT %I CHECK (action IN (''INSERT'', ''UPDATE'', ''DELETE'', ''TRUNCATE''))', r.conname);
+  END LOOP;
+END
+$do$;
+
+CREATE OR REPLACE FUNCTION public.zero_loss_guard_settings_truncate_audit()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+  v_actor text;
+BEGIN
+  IF current_setting('role', true) = 'authenticated' THEN
+    v_actor := NULLIF(current_setting('request.jwt.claim.sub', true), '');
+  ELSE
+    v_actor := COALESCE(NULLIF(current_setting('gwa.actor_id', true), ''), NULLIF(current_setting('request.jwt.claim.sub', true), ''));
+  END IF;
+  IF v_actor IS NULL THEN
+    BEGIN
+      v_actor := NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub';
+    EXCEPTION WHEN others THEN
+      v_actor := NULL;
+    END;
+  END IF;
+  IF v_actor IS NULL OR v_actor !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+    v_actor := NULL;
+  END IF;
+
+  INSERT INTO public.pricing_param_audit (table_name, row_key, action, old_value, new_value, actor_id, db_role)
+  VALUES ('platform_settings', '*', 'TRUNCATE', NULL,
+          jsonb_build_object('session_user', session_user::text, 'current_user', current_user::text),
+          v_actor::uuid,
+          COALESCE(NULLIF(current_setting('role', true), 'none'), session_user::text));
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.zero_loss_guard_settings_truncate_audit() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_zero_loss_guard_settings_truncate_audit ON public.platform_settings;
+CREATE TRIGGER trg_zero_loss_guard_settings_truncate_audit
+  AFTER TRUNCATE ON public.platform_settings
+  FOR EACH STATEMENT EXECUTE FUNCTION public.zero_loss_guard_settings_truncate_audit();
 
 INSERT INTO public.platform_settings (key, value, description)
 VALUES (
