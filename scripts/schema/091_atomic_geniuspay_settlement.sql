@@ -45,7 +45,7 @@ CREATE OR REPLACE FUNCTION public.gwa_settle_geniuspay_payment(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_order public.orders%ROWTYPE;
@@ -57,11 +57,15 @@ DECLARE
   v_ledger_inserted boolean := false;
   v_escrow_repaired boolean := false;
   v_rows integer;
+  v_paid_status text;
+  v_paid_escrow text;
 BEGIN
   IF p_order_id IS NULL OR NULLIF(BTRIM(p_reference), '') IS NULL THEN
     RAISE EXCEPTION 'invalid settlement request';
   END IF;
-  IF COALESCE(current_setting('request.jwt.claim.role', true), auth.role()) <> 'service_role' THEN
+  -- Garde QA (09/12) : claim legacy vide ignoré, absence de JWT → '' → refus. Un trigger prod (COALESCE sans NULLIF)
+  -- qui neutraliserait l'écriture est rattrapé par la garde de persistance plus bas (transaction annulée).
+  IF COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), auth.role(), '') <> 'service_role' THEN
     RAISE EXCEPTION 'service role required';
   END IF;
 
@@ -146,7 +150,12 @@ BEGIN
           ELSE 'confirmed'
         END,
         updated_at = NOW()
-    WHERE id = p_order_id;
+    WHERE id = p_order_id
+    RETURNING payment_status, escrow_status INTO v_paid_status, v_paid_escrow;
+    -- Défense en profondeur : un trigger qui neutraliserait l'écriture annule toute la transaction.
+    IF v_paid_status IS DISTINCT FROM 'paid' OR v_paid_escrow IS DISTINCT FROM 'held' THEN
+      RAISE EXCEPTION 'order payment state was not persisted';
+    END IF;
   ELSIF v_order.escrow_status = 'pending' THEN
     UPDATE public.orders
     SET escrow_status = 'held',

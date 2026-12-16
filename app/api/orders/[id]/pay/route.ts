@@ -208,7 +208,8 @@ export async function POST(request: NextRequest, context: Ctx) {
         .update({
           payment_reference: payment.reference,
           payment_method: "geniuspay",
-          payment_status: "processing",
+          // Pas de 'processing' : orders_payment_status_check (prod) n'accepte que
+          // pending, paid, failed, refunded. La commande reste pending avec sa référence.
           updated_at: new Date().toISOString(),
         })
         .eq("id", id)

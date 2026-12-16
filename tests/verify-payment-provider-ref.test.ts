@@ -22,7 +22,7 @@ const { getGeniusPayPayment, checkRateLimit, settleRpc, calls, baseOrder, buyer,
       buyer_id: buyer.id,
       total_amount: 2500,
       currency: "XOF",
-      payment_status: "processing",
+      payment_status: "pending",
       payment_method: "geniuspay",
       payment_reference: reference,
     }
@@ -148,7 +148,7 @@ function context() {
 describe("POST /api/orders/[id]/verify-payment", () => {
   beforeEach(() => {
     calls.length = 0
-    baseOrder.payment_status = "processing"
+    baseOrder.payment_status = "pending"
     checkRateLimit.mockResolvedValue({ success: true, remaining: 1, resetAt: 0 })
     settleRpc.mockReset()
     settleRpc.mockResolvedValue({ data: { ok: true, already_paid: false, repaired: false }, error: null })
