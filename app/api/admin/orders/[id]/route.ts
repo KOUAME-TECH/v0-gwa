@@ -3,6 +3,9 @@ import { requireAdminSection } from "@/lib/auth/require-admin"
 import { denyAdminAccess } from "@/lib/auth/admin-response"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { ORDER_LIFECYCLE, isOrderLifecycle } from "@/lib/orders/lifecycle"
+import { getFeatureFlag } from "@/lib/feature-flags/server"
+import { ADMIN_ORDER_TRANSITIONS_FLAG } from "@/lib/feature-flags/backoffice"
+import { checkAdminOrderTransition } from "@/lib/orders/admin-transitions"
 
 type Ctx = { params: Promise<{ id: string }> }
 
@@ -68,6 +71,45 @@ export async function PATCH(request: NextRequest, context: Ctx) {
       return NextResponse.json({ error: "Commande introuvable" }, { status: 404 })
     }
 
+    // B4 (#109) : matrice de transitions serveur, drapeau admin_order_transitions (éteint = inchangé).
+    const strict = !noteOnly && (await getFeatureFlag(ADMIN_ORDER_TRANSITIONS_FLAG))
+    if (strict && !(existing.status === status && !refund)) {
+      const { data: full } = await gate.admin
+        .from("orders")
+        .select("status, payment_status, escrow_status, lifecycle_status, confirmed_by_buyer_at")
+        .eq("id", id)
+        .maybeSingle()
+      const check = checkAdminOrderTransition(full ?? existing, status, { refund })
+      if (!check.ok) {
+        // Tentative refusée tracée (best effort : le refus ne dépend pas de la trace).
+        await gate.admin.from("audit_logs").insert({
+          action: "order_transition_refused",
+          user_id: gate.user.id,
+          target_id: id,
+          target_type: "order",
+          metadata: { from: check.from, to: check.to, code: check.code, refund, role: gate.role.role },
+          severity: "warning",
+        })
+        return NextResponse.json(
+          { error: check.message, code: check.code, from: check.from, to: check.to },
+          { status: 409, headers: { "Cache-Control": "private, no-store" } },
+        )
+      }
+      // Transition acceptée : journalisée AVANT l'écriture (échec fermé).
+      const { error: auditError } = await gate.admin.from("audit_logs").insert({
+        action: "order_status_transition",
+        user_id: gate.user.id,
+        target_id: id,
+        target_type: "order",
+        metadata: { from: check.from, to: check.to, reason: reason || null, role: gate.role.role },
+        severity: "info",
+      })
+      if (auditError) {
+        console.error("[api/admin/orders/id] audit transition", auditError.message)
+        return NextResponse.json({ error: "Journalisation impossible, statut inchangé" }, { status: 500 })
+      }
+    }
+
     if (!refund && !noteOnly && existing.status === status) {
       return NextResponse.json({
         success: true,
@@ -97,7 +139,8 @@ export async function PATCH(request: NextRequest, context: Ctx) {
       status_changed_by: gate.user?.id,
     }
     if (refund) patch.payment_status = "refunded"
-    if (status === "paid") patch.payment_status = "paid"
+    // Drapeau allumé : payment_status n'est jamais forcé (le paiement est déjà vérifié par le prestataire).
+    if (status === "paid" && !strict) patch.payment_status = "paid"
     if (status === "completed") patch.confirmed_by_buyer_at = new Date().toISOString()
 
     const { data, error } = await gate.admin

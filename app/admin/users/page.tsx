@@ -67,6 +67,7 @@ import {
   isAdminRole,
   isSuperAdmin,
 } from "@/lib/auth/admin-permissions"
+import { PiiValue } from "@/components/admin/pii-value"
 
 interface User {
   id: string
@@ -112,6 +113,8 @@ export default function AdminUsersPage() {
   const [profileDeletionEnabled, setProfileDeletionEnabled] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
+  /** B2 : true seulement si /api/admin/users renvoie piiMasked (drapeau admin_pii_masking). */
+  const [piiMasked, setPiiMasked] = useState(false)
   const pageSize = 20
 
   useEffect(() => {
@@ -149,6 +152,7 @@ export default function AdminUsersPage() {
       setUsers(payload.users || [])
       setTotalCount(payload.total || 0)
       setProfileDeletionEnabled(payload.profileDeletion?.enabled === true)
+      setPiiMasked(payload.piiMasked === true)
       if (payload.callerRole && isAdminRole(payload.callerRole)) {
         setCallerRole(payload.callerRole)
       }
@@ -172,6 +176,7 @@ export default function AdminUsersPage() {
       if (!res.ok) throw new Error(payload.error || "Recherche impossible")
       setUsers(payload.users || [])
       setTotalCount(payload.total || payload.users?.length || 0)
+      setPiiMasked(payload.piiMasked === true)
     } catch (err) {
       console.error("[admin/users search]", err)
     }
@@ -480,7 +485,9 @@ export default function AdminUsersPage() {
                             </Avatar>
                             <div>
                               <p className="font-medium">{user.full_name || "Sans nom"}</p>
-                              <p className="text-sm text-muted-foreground">{user.email}</p>
+                              <p className="text-sm text-muted-foreground">
+                                <PiiValue value={user.email} masked={piiMasked} targetType="profile" targetId={user.id} field="email" />
+                              </p>
                             </div>
                           </div>
                         </TableCell>
