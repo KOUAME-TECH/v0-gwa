@@ -28,6 +28,8 @@ const state = {
   otpCalls: [] as { email: string; options: Record<string, unknown> }[],
   verifyCalls: [] as { email: string; token: string; type: string }[],
   goodCode: "123456",
+  verifyError: null as null | { name?: string; message?: string; status?: number },
+  issued: new Set<string>(),
 }
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -37,11 +39,14 @@ vi.mock("@/lib/supabase/server", () => ({
         if (state.otpThrows) throw new Error("network down")
         if (state.otpDelayMs) await new Promise((r) => setTimeout(r, state.otpDelayMs))
         state.otpCalls.push(args)
+        if (!state.otpError) state.issued.add(args.email)
         return { data: {}, error: state.otpError }
       },
       verifyOtp: async (args: { email: string; token: string; type: string }) => {
         state.verifyCalls.push(args)
-        return args.token === state.goodCode
+        if (state.verifyError) return { data: { user: null }, error: state.verifyError }
+        // Comme GoTrue : un code n'est bon que s'il a été émis pour cette adresse.
+        return args.token === state.goodCode && state.issued.has(args.email)
           ? { data: { user: { id: "u1" }, session: {} }, error: null }
           : { data: { user: null }, error: { name: "AuthApiError", message: "Token has expired or is invalid", status: 403 } }
       },
@@ -92,9 +97,14 @@ beforeEach(() => {
   state.otpDelayMs = 0
   state.otpCalls = []
   state.verifyCalls = []
+  state.verifyError = null
+  state.issued = new Set()
   delete process.env.NEXT_PUBLIC_SITE_URL
+  // Les tests de plafond par IP supposent les en-têtes de proxy fiables (comme sur Vercel).
+  vi.stubEnv("VERCEL", "1")
 })
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -284,7 +294,7 @@ describe("POST /api/auth/email-otp — envoi", () => {
     expect([b2.status, b2.body]).toEqual([a2.status, a2.body])
   })
 
-  it("échec d'envoi : le délai de 60 s est libéré (vraie nouvelle tentative), réponse inchangée ; compte inconnu : délai gardé", async () => {
+  it("GoTrue injoignable (réseau, statut 0) : le délai de 60 s est libéré (vraie nouvelle tentative), réponse inchangée", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {})
     const ip = newIp()
     const known = newEmail()
@@ -293,13 +303,52 @@ describe("POST /api/auth/email-otp — envoi", () => {
     state.otpError = null
     const a2 = await post({ email: known }, { ip })
     expect(state.otpCalls.filter((c) => c.email === known)).toHaveLength(2)
-    state.otpError = { code: "user_not_found", message: "User not found", status: 400 }
-    const unknown = newEmail()
-    const b1 = await post({ email: unknown }, { ip })
-    const b2 = await post({ email: unknown }, { ip })
-    expect(state.otpCalls.filter((c) => c.email === unknown)).toHaveLength(1)
-    for (const r of [a2, b1, b2]) expect([r.status, r.body, r.headers]).toEqual([a1.status, a1.body, a1.headers])
+    for (const r of [a2]) expect([r.status, r.body, r.headers]).toEqual([a1.status, a1.body, a1.headers])
   })
+
+  it("P1-A : échec GoTrue (500, 502, 503, 429) puis réessai immédiat < 60 s : connu et inconnu indiscernables (même réponse, même nombre d'appels GoTrue)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const failures = [
+      { name: "AuthRetryableFetchError", message: "Error sending magic link email", status: 500 },
+      { name: "AuthRetryableFetchError", message: "HTTP 502", status: 502 },
+      { name: "AuthRetryableFetchError", message: "HTTP 503", status: 503 },
+      { code: "over_email_send_rate_limit", message: "rate limit", status: 429 },
+    ]
+    for (const failure of failures) {
+      const ip = newIp()
+      const known = newEmail()
+      const unknown = newEmail()
+      const seq: Record<string, unknown[]> = {}
+      for (const [label, email] of [["known", known], ["unknown", unknown]] as const) {
+        const before = state.otpCalls.filter((c) => c.email === email).length
+        const rs = []
+        const counts = []
+        for (let i = 0; i < 3; i++) {
+          state.otpError = label === "known" ? failure : { code: "user_not_found", message: "User not found", status: 400 }
+          if (label === "known" && i > 0) state.otpError = null // la panne est passée au réessai : un rappel de GoTrue serait visible
+          const r = await post({ email }, { ip })
+          rs.push([r.status, r.body, r.headers])
+          counts.push(state.otpCalls.filter((c) => c.email === email).length - before)
+        }
+        seq[label] = [rs, counts]
+      }
+      expect(seq.known, JSON.stringify(failure)).toEqual(seq.unknown)
+      expect((seq.known as [unknown, number[]])[1]).toEqual([1, 1, 1])
+    }
+  }, 30000)
+
+  it("P2 : hors Vercel et sans proxy de confiance, x-real-ip / x-forwarded-for ne permettent pas de contourner le plafond par IP", async () => {
+    vi.stubEnv("VERCEL", "")
+    vi.stubEnv("VERCEL_ENV", "")
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "")
+    const statuses: number[] = []
+    for (let i = 0; i < 22; i++) {
+      const r = await post({ email: newEmail() }, { headers: { "x-vercel-forwarded-for": "", "x-real-ip": `198.51.100.${i}`, "x-forwarded-for": `203.0.113.${i}` } })
+      statuses.push(r.status)
+    }
+    expect(statuses[20]).toBe(429)
+    expect(statuses[21]).toBe(429)
+  }, 30000)
 
   it("après 60 s l'envoi est de nouveau possible ; 5 envois par heure puis réponse neutre sans envoi", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
@@ -362,7 +411,7 @@ describe("POST /api/auth/email-otp/verify — vérification serveur", () => {
     expect(state.verifyCalls).toHaveLength(EMAIL_OTP_MAX_VERIFY_ATTEMPTS)
   })
 
-  it("expiration : au-delà de 600 s le code est refusé sans appeler Supabase", async () => {
+  it("expiration : au-delà de 600 s le code est refusé (appel GoTrue factice, résultat ignoré)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(new Date("2026-12-09T11:00:00Z"))
     const email = newEmail()
@@ -371,7 +420,7 @@ describe("POST /api/auth/email-otp/verify — vérification serveur", () => {
     const r = await verify({ email, code: state.goodCode })
     expect(r.status).toBe(400)
     expect(r.body.code).toBe("EMAIL_OTP_INVALID")
-    expect(state.verifyCalls).toHaveLength(0)
+    expect(state.verifyCalls).toEqual([{ email, token: "000000", type: "email" }]) // appel factice : le bon code n'est pas transmis
   })
 
   it("un renvoi refusé par Supabase ne prolonge pas l'ancien code (horodatage conservé)", async () => {
@@ -387,17 +436,17 @@ describe("POST /api/auth/email-otp/verify — vérification serveur", () => {
     vi.setSystemTime(Date.now() + (EMAIL_OTP_TTL_SECONDS - 120 + 1) * 1000) // T0 + 601 s
     const r = await verify({ email, code: state.goodCode })
     expect(r.status).toBe(400)
-    expect(state.verifyCalls).toHaveLength(0)
+    expect(state.verifyCalls).toEqual([{ email, token: "000000", type: "email" }]) // appel factice, résultat ignoré
   })
 
-  it("compte inconnu : aucune émission, la vérification répond comme pour un mauvais code", async () => {
+  it("compte inconnu : horodatage posé comme pour un compte connu, GoTrue appelé, réponse « mauvais code »", async () => {
     state.otpError = { code: "user_not_found", message: "User not found", status: 400 }
     const unknown = newEmail()
     await post({ email: unknown })
     const r = await verify({ email: unknown, code: "123456" })
     expect(r.status).toBe(400)
     expect(r.body.code).toBe("EMAIL_OTP_INVALID")
-    expect(state.verifyCalls).toHaveLength(0)
+    expect(state.verifyCalls).toEqual([{ email: unknown, token: "123456", type: "email" }])
   })
 
   it("juste avant 600 s le code est encore accepté", async () => {
@@ -420,13 +469,67 @@ describe("POST /api/auth/email-otp/verify — vérification serveur", () => {
     expect(never.body).toEqual(wrong.body)
   })
 
+  it("P1-B : GoTrue en 500 sur la vérification : compte connu et compte inconnu = même réponse (statut, corps, en-têtes)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const known = newEmail()
+    await post({ email: known })
+    state.otpError = { code: "user_not_found", message: "User not found", status: 400 }
+    const unknown = newEmail()
+    await post({ email: unknown })
+    state.verifyError = { name: "AuthRetryableFetchError", message: "HTTP 500", status: 500 }
+    const snap = async (email: string) => {
+      const { POST } = await import("@/app/api/auth/email-otp/verify/route")
+      const res = await POST(new Request("https://mygwa.org/api/auth/email-otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-vercel-forwarded-for": newIp() },
+        body: JSON.stringify({ email, code: "654321" }),
+      }))
+      return { status: res.status, body: await res.json(), headers: JSON.stringify([...res.headers.entries()].sort()) }
+    }
+    const a = await snap(known)
+    const b = await snap(unknown)
+    expect(a.status).toBe(400)
+    expect(a.body.code).toBe("EMAIL_OTP_INVALID")
+    expect(a).toEqual(b)
+    // jamais émis : même réponse aussi
+    expect(await snap(newEmail())).toEqual(a)
+  })
+
+  it("P1-B : plancher de latence constant sur la vérification (connu, inconnu, jamais émis, code bon)", async () => {
+    const known = newEmail()
+    await post({ email: known })
+    state.otpError = { code: "user_not_found", message: "User not found", status: 400 }
+    const unknown = newEmail()
+    await post({ email: unknown })
+    state.otpError = null
+    const timed = async (body: unknown) => {
+      const { POST } = await import("@/app/api/auth/email-otp/verify/route")
+      const t0 = Date.now()
+      const res = await POST(new Request("https://mygwa.org/api/auth/email-otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-vercel-forwarded-for": newIp() },
+        body: JSON.stringify(body),
+      }))
+      return { status: res.status, ms: Date.now() - t0 }
+    }
+    const rs = [
+      await timed({ email: known, code: "654321" }),
+      await timed({ email: unknown, code: "654321" }),
+      await timed({ email: newEmail(), code: "654321" }),
+      await timed({ email: known, code: state.goodCode }),
+    ]
+    expect(rs.map((r) => r.status)).toEqual([400, 400, 400, 200])
+    for (const r of rs) expect(r.ms).toBeGreaterThanOrEqual(FLOOR - 5)
+    expect(state.verifyCalls).toHaveLength(4) // GoTrue appelé dans tous les cas
+  })
+
   it("plafond par IP seule sur la vérification : 30 puis 429", async () => {
     const ip = newIp()
     for (let i = 0; i < 30; i++) expect((await verify({ email: newEmail(), code: "000000" }, ip)).status).toBe(400)
     const r = await verify({ email: newEmail(), code: "000000" }, ip)
     expect(r.status).toBe(429)
     expect(Number(r.retryAfter)).toBeGreaterThan(0)
-  })
+  }, 30000)
 })
 
 describe("écran de connexion (analyse du code source par AST)", () => {
@@ -496,5 +599,21 @@ describe("écran de connexion (analyse du code source par AST)", () => {
     const sms = calls.filter((c) => c.fn === "handleSendOtp")
     expect(sms.some((c) => c.callee === "isSmsDeliveryFailure")).toBe(true)
     expect(sms.some((c) => c.callee === "setEmailStep" && c.text.includes('"otp-verify"'))).toBe(false)
+  })
+})
+
+describe("IP client pour les plafonds OTP e-mail (P2)", () => {
+  it("Vercel ou proxy de confiance : en-têtes utilisés ; sinon seau commun, en-têtes ignorés", async () => {
+    const { resolveRateLimitClientIp } = await import("@/lib/security/client-ip")
+    const h = new Headers({ "x-real-ip": "198.51.100.7", "x-forwarded-for": "203.0.113.9" })
+    vi.stubEnv("VERCEL", "1")
+    expect(resolveRateLimitClientIp(h)).toBe("198.51.100.7")
+    vi.stubEnv("VERCEL", "")
+    vi.stubEnv("VERCEL_ENV", "")
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "")
+    expect(resolveRateLimitClientIp(h)).toBe("untrusted")
+    expect(resolveRateLimitClientIp(new Headers({ "x-real-ip": "198.51.100.8" }))).toBe("untrusted")
+    vi.stubEnv("TRUSTED_PROXY_HEADERS", "true")
+    expect(resolveRateLimitClientIp(h)).toBe("198.51.100.7")
   })
 })

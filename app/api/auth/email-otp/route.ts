@@ -1,7 +1,7 @@
 import { NextResponse, after } from "next/server"
 import { createClient } from "@/lib/supabase/server"
 import { RATE_LIMITS, rateLimit } from "@/lib/security/rate-limiter"
-import { resolveClientIp } from "@/lib/security/client-ip"
+import { resolveRateLimitClientIp } from "@/lib/security/client-ip"
 import { OTP_POLICY } from "@/lib/auth/otp-store"
 import { emailOtpStorageReady, markEmailOtpIssued, releaseEmailOtpCooldown, reserveEmailOtpCooldown } from "@/lib/auth/email-otp-state"
 import {
@@ -27,9 +27,13 @@ const TIMED_OUT = { timedOut: true } as const
 /**
  * Issue d'un envoi (au premier plan ou en arrière-plan). Jamais visible dans la réponse HTTP :
  *  - succès : horodatage d'émission (seule une émission confirmée ouvre la vérification, durée ≤ 600 s) ;
- *  - compte inconnu (neutral) : rien n'est émis, on garde le délai de 60 s (comme pour un compte connu) ;
- *  - échec (limite Supabase, SMTP, réseau, exception) : journal serveur, ancien horodatage conservé,
- *    délai de 60 s libéré pour qu'une vraie nouvelle tentative soit possible.
+ *  - compte inconnu (neutral) : horodatage posé comme pour une émission confirmée, délai de 60 s gardé.
+ *    La vérification appelle alors GoTrue de la même façon pour un compte connu et un compte inconnu (P1-B) ;
+ *  - échec propre au compte (5xx SMTP, 429 GoTrue) : journal serveur, ancien horodatage conservé,
+ *    délai de 60 s GARDÉ, exactement comme pour un compte inconnu (P1-A : le libérer permettait un réessai
+ *    qui rappelait GoTrue et reposait le cookie PKCE pour un compte connu seulement) ;
+ *  - GoTrue injoignable (erreur réseau réelle, statut 0) : indépendant du compte → délai libéré pour
+ *    permettre une vraie nouvelle tentative.
  */
 async function settle(hash: string, outcome: SendOutcome): Promise<void> {
   try {
@@ -38,12 +42,24 @@ async function settle(hash: string, outcome: SendOutcome): Promise<void> {
       return
     }
     const kind = classifyEmailOtpError(outcome.error)
-    if (kind === "neutral") return
+    if (kind === "neutral") {
+      await markEmailOtpIssued(hash)
+      return
+    }
     logSendIssue(kind, outcome.error)
-    await releaseEmailOtpCooldown(hash)
+    if (isGoTrueUnreachable(outcome.error)) await releaseEmailOtpCooldown(hash)
   } catch (err) {
     console.error("[auth/email-otp]", JSON.stringify({ kind: "settle_exception", message: err instanceof Error ? err.message.slice(0, 120) : "error" }))
   }
+}
+
+/**
+ * GoTrue injoignable : aucune réponse HTTP reçue (statut 0 : fetch en échec, DNS, connexion refusée).
+ * auth-js renvoie aussi AuthRetryableFetchError pour les réponses 5xx de GoTrue, mais avec leur statut
+ * (500-599) : ce n'est PAS une panne réseau, et ces réponses ne touchent que les comptes existants.
+ */
+function isGoTrueUnreachable(err: SendError): boolean {
+  return err.status === 0
 }
 
 /** Journal serveur utile, sans e-mail ni code : type, statut, code et début du message. */
@@ -68,6 +84,8 @@ function logSendIssue(kind: string, err: SendError) {
  *  - une demande limitée (60 s, heure, IP + e-mail) reçoit la MÊME réponse neutre 200 qu'un envoi ;
  *  - toute panne d'envoi (SMTP, limite Supabase, réseau, exception) est journalisée côté serveur et
  *    reçoit la MÊME réponse neutre 200 : plus aucun 503 sur ce point d'entrée (Sentinelle 1) ;
+ *  - le délai de 60 s est réservé et gardé de la même façon pour un compte connu et un compte inconnu,
+ *    y compris après un échec d'envoi (P1-A) ; il n'est libéré que si GoTrue est injoignable ;
  *  - même statut, même corps, mêmes en-têtes ; latence plancher constante (emailOtpMinLatencyMs),
  *    le temps déjà écoulé est déduit ; un envoi plus lent se termine en arrière-plan.
  * Seules réponses différentes, indépendantes du compte, décidées avant toute opération liée à l'adresse :
@@ -104,7 +122,7 @@ export async function POST(request: Request) {
     }
 
     // Plafond par IP seule (ne dépend pas du compte).
-    const ip = resolveClientIp(request.headers)
+    const ip = resolveRateLimitClientIp(request.headers)
     const ipLimit = await rateLimit(`OTP_EMAIL_IP:${ip}`, EMAIL_OTP_IP_SEND_LIMIT)
     if (!ipLimit.success) {
       await pad()

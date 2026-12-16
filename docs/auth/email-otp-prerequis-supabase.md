@@ -38,13 +38,21 @@ vérifier dans le tableau de bord avant la mise en production de la PR.
   Envoyer des codes de connexion par ce canal sans validation de délivrabilité risque de bloquer les connexions.
 
 Conclusion : correction impossible côté code seul. Les réglages ci-dessus sont des **prérequis de mise en production**
-pour Yao, et le contournement est un **risque résiduel accepté jusqu'à l'option 1 + 2 ci-dessous**.
+pour Yao, et le contournement est un **risque résiduel, accepté tant que l'option 2 (Send Email Hook, recommandée par la
+QA) ou l'option 3 n'est pas en place**. L'option 1 seule ne ferme rien.
 
-## Risque résiduel (à accepter explicitement avant mise en prod)
+## Limites des limites GoTrue par IP
+- `rate_limit_otp` et `rate_limit_verify` fonctionnent par seau à jetons : des rafales jusqu'à la valeur du réglage
+  (30 par défaut) sont possibles, et ces limites se contournent en faisant tourner les IP.
+- Le serveur Next appelle GoTrue depuis sa propre IP de sortie. Les vérifications qui passent par
+  `POST /api/auth/email-otp/verify` partagent donc ce quota par IP avec tous les utilisateurs, et avec un éventuel
+  appel direct venant de la même IP. Un réglage trop bas peut bloquer des vérifications légitimes.
+
+## Risque résiduel (acceptation écrite de Yao requise avant mise en prod)
 | Risque | Ce qui le borne aujourd'hui | Fermé par |
 |---|---|---|
-| Envoi de codes en masse via `/auth/v1/otp` direct | `smtp_max_frequency` 60 s, `rate_limit_otp`, `rate_limit_email_sent` (réglages Supabase) | options 1 + 2 ou 3 |
-| Force brute directe de `/auth/v1/verify` (hors 5 essais applicatifs) | `rate_limit_verify` par IP, code à 6 chiffres, expiration ≤ 600 s | options 1 + 2 ou 4 |
+| Envoi de codes en masse via `/auth/v1/otp` direct | `smtp_max_frequency` 60 s, `rate_limit_otp`, `rate_limit_email_sent` (réglages Supabase) | option 2 (ou 3) ; l'option 1 seule ne ferme rien |
+| Force brute directe de `/auth/v1/verify` (hors 5 essais applicatifs) | `rate_limit_verify` par IP, code à 6 chiffres, expiration ≤ 600 s | option 2 ou 4 ; l'option 1 seule ne ferme rien |
 | Code valable plus de 600 s par l'appel direct | `mailer_otp_exp` ≤ 600 s | réglage seul |
 | Création de compte via `shouldCreateUser: true` direct | « Allow new users to sign up » (déjà le cas pour l'inscription par mot de passe) | hors périmètre |
 
@@ -58,16 +66,16 @@ pour Yao, et le contournement est un **risque résiduel accepté jusqu'à l'opti
 - Aucun test avec envoi réel sans go écrit de Yao.
 
 ## Pour fermer complètement le contournement (options, chacune demande un go)
-1. **Codes applicatifs** : le serveur émet et vérifie lui-même le code (haché dans Redis, comme l'OTP SMS de
+1. **Codes applicatifs (seule, cette option ne ferme rien : voir plus haut)** : le serveur émet et vérifie lui-même le code (haché dans Redis, comme l'OTP SMS de
    `lib/auth/otp-store.ts`), l'envoie par un service d'e-mail transactionnel, puis crée la session côté serveur
    (`auth.admin.generateLink({ type: "magiclink" })` puis `verifyOtp({ token_hash })`, comme `app/api/auth/verify-otp`).
    Prérequis : un fournisseur d'e-mail transactionnel (le module AgentMail actuel sert au contact, pas à l'auth).
-2. **Send Email Hook** : un hook qui refuse les e-mails `magiclink` / OTP non demandés par le serveur. Attention : avec
+2. **Send Email Hook (recommandé par la QA)** : un hook qui reçoit tous les e-mails d'auth, y compris ceux déclenchés par un appel direct, et peut n'envoyer les magic links / OTP que s'ils viennent du serveur (secret partagé) ; les autres e-mails (inscription, récupération) doivent être relayés. Détail : qui refuse les e-mails `magiclink` / OTP non demandés par le serveur. Attention : avec
    ce hook, Supabase n'envoie plus aucun e-mail lui-même (inscription, récupération) ; le hook doit tous les envoyer.
-3. **CAPTCHA Auth** (Turnstile ou hCaptcha) : impose un jeton CAPTCHA sur `/otp`, et aussi sur les connexions par mot de
+3. **CAPTCHA Auth** (Turnstile ou hCaptcha), utile en complément : freine l'automatisation de `/otp` mais peut être résolu ou relayé, ne protège pas `/verify`, et touche la connexion par mot de passe, l'inscription et Google. Impose un jeton CAPTCHA sur `/otp`, et aussi sur les connexions par mot de
    passe et l'inscription ; tous les parcours doivent alors transmettre le jeton.
 4. **Custom Access Token Hook** : refuser l'émission d'une session OTP sans autorisation préalable posée par la route
    serveur. Demande une migration et une modification du parcours SMS (qui crée aussi des sessions par `verifyOtp`).
 
-Recommandation : appliquer le tableau ci-dessus avant la mise en production, puis l'option 1 quand un fournisseur
-d'e-mail transactionnel est choisi.
+Recommandation : appliquer le tableau ci-dessus avant la mise en production, puis l'option 2 (Send Email Hook,
+recommandée par la QA). L'acceptation écrite du risque résiduel par Yao reste requise.
