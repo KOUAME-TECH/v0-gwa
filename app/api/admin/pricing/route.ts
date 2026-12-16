@@ -1,11 +1,19 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireAdminSection } from "@/lib/auth/require-admin"
-import { denyAdminAccess, adminJson } from "@/lib/auth/admin-response"
 import { canEditCommercialSettings, isSuperAdmin } from "@/lib/auth/admin-permissions"
 import { assertSameOrigin } from "@/lib/security/csrf"
 import { checkRateLimit } from "@/lib/security/rate-limiter"
 import { platformPricingFromRows } from "@/lib/pricing/margin-simulator"
 import { loadGridParams } from "@/lib/pricing/grid-server"
+import {
+  applyPlanPatch,
+  applyPricingSettings,
+  isFieldError,
+  parsePlanPatch,
+  parsePricingSettings,
+} from "@/lib/pricing/admin-pricing-apply"
+import { fetchFeatureFlag } from "@/lib/feature-flags/core"
+import { FOUR_EYES_PRICING_FLAG, createChangeRequest } from "@/lib/admin/four-eyes"
 
 /** Réglages plateforme lus par gwa_quote_pricing (lecture seule ici). */
 const PLATFORM_PRICING_KEYS = [
@@ -15,39 +23,14 @@ const PLATFORM_PRICING_KEYS = [
   "payout_fee_cost",
 ] as const
 
-const PLAN_FIELDS = [
-  "monthly_fee",
-  "commission_rate",
-  "buyer_service_fee_fixed",
-  "buyer_service_fee_rate",
-  "franchise_threshold",
-  "franchise_cap",
-  "switch_threshold",
-  "is_active",
-] as const
-
-function isFieldError(value: unknown): value is { error: string } {
-  return Boolean(value) && typeof value === "object" && "error" in (value as object)
-}
-
-function intField(value: unknown, allowNull: boolean) {
-  if (value === null || value === "") return allowNull ? null : { error: "nombre requis" }
-  const n = Number(value)
-  if (!Number.isInteger(n) || n < 0) return { error: "entier positif requis" }
-  return n
-}
-
-function rateField(value: unknown) {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < 0 || n > 1) return { error: "taux entre 0 et 1" }
-  return n
-}
-
 export async function GET() {
   try {
     const gate = await requireAdminSection("pricing")
     if (!gate.isAdmin || !gate.admin) {
-      return denyAdminAccess(gate)
+      return NextResponse.json(
+        { error: gate.error || "Accès refusé" },
+        { status: gate.user ? 403 : 401 },
+      )
     }
     const [plans, settings, audit, platformRows, grid, paramAudit] = await Promise.all([
       gate.admin.from("pricing_plans").select("*").order("target").order("monthly_fee"),
@@ -87,6 +70,12 @@ export async function GET() {
   }
 }
 
+/**
+ * PATCH /api/admin/pricing — super_admin | finance_admin.
+ * four_eyes_pricing éteint (défaut) : application immédiate, comportement historique.
+ * four_eyes_pricing allumé (D4 #105) : création d'une demande (202) que seule une AUTRE personne
+ * super_admin | finance_admin peut approuver (POST /api/admin/change-requests/[id]). Motif obligatoire.
+ */
 export async function PATCH(request: NextRequest) {
   try {
     const csrf = assertSameOrigin(request)
@@ -97,104 +86,78 @@ export async function PATCH(request: NextRequest) {
     }
     const gate = await requireAdminSection("pricing")
     if (!gate.isAdmin || !gate.admin || !gate.user || !gate.role) {
-      return denyAdminAccess(gate)
+      return NextResponse.json(
+        { error: gate.error || "Accès refusé" },
+        { status: gate.user ? 403 : 401 },
+      )
     }
     if (!canEditCommercialSettings(gate.role.role)) {
-      return adminJson(
+      return NextResponse.json(
         { error: "Seul un responsable financier peut modifier ces montants." },
-        403,
+        { status: 403 },
       )
     }
 
     const body = await request.json().catch(() => null)
+    const fourEyes = await fetchFeatureFlag(FOUR_EYES_PRICING_FLAG)
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : ""
+    if (fourEyes && reason.length < 3) {
+      return NextResponse.json({ error: "Motif obligatoire (double validation active)" }, { status: 400 })
+    }
+
     if (body?.settings) {
-      const aggregatorRate = rateField(body.settings.aggregator_rate)
-      const aggregatorFixed = intField(body.settings.aggregator_fixed, false)
-      const alert = intField(body.settings.margin_alert_fcfa, false)
-      if (isFieldError(aggregatorRate) || isFieldError(aggregatorFixed) || isFieldError(alert)) {
-        return NextResponse.json({ error: "Paramètres simulateur invalides" }, { status: 400 })
+      const next = parsePricingSettings(body.settings)
+      if (isFieldError(next)) {
+        return NextResponse.json({ error: next.error }, { status: 400 })
       }
-      const { data: before } = await gate.admin
-        .from("pricing_settings")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle()
-      const next = {
-        aggregator_rate: aggregatorRate,
-        aggregator_fixed: aggregatorFixed,
-        margin_alert_fcfa: alert,
-        updated_at: new Date().toISOString(),
+      if (fourEyes) {
+        const created = await createChangeRequest(gate.admin, {
+          kind: "pricing_settings_update",
+          target_id: "pricing_settings:1",
+          payload: { next },
+          reason: reason.slice(0, 500),
+          requested_by: gate.user.id,
+        })
+        if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status })
+        return NextResponse.json({ success: true, pending: true, change_request_id: created.id }, { status: 202 })
       }
-      const { error } = await gate.admin.from("pricing_settings").update(next).eq("id", 1)
-      if (error) return NextResponse.json({ error: error.message }, { status: 400 })
-      await gate.admin.from("pricing_plan_audit").insert({
-        actor_id: gate.user.id,
-        action: "settings_update",
-        before_state: before,
-        after_state: next,
-      })
+      const applied = await applyPricingSettings(gate.admin, gate.user.id, next)
+      if (!applied.ok) return NextResponse.json({ error: applied.error }, { status: applied.status })
       return NextResponse.json({ success: true })
     }
 
     const planId = String(body?.plan_id || "")
     if (!planId) return NextResponse.json({ error: "plan_id requis" }, { status: 400 })
 
-    const { data: before, error: findError } = await gate.admin
+    const { data: existing, error: findError } = await gate.admin
       .from("pricing_plans")
-      .select("*")
+      .select("id")
       .eq("id", planId)
       .maybeSingle()
-    if (findError || !before) {
+    if (findError || !existing) {
       return NextResponse.json({ error: "Offre introuvable" }, { status: 404 })
     }
 
-    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() }
-    for (const key of PLAN_FIELDS) {
-      if (!(key in (body?.patch || {}))) continue
-      const raw = body.patch[key]
-      if (key === "is_active") {
-        patch[key] = Boolean(raw)
-        continue
-      }
-      if (key === "commission_rate" || key === "buyer_service_fee_rate") {
-        const parsed = rateField(raw)
-        if (isFieldError(parsed)) {
-          return NextResponse.json({ error: `${key}: ${parsed.error}` }, { status: 400 })
-        }
-        patch[key] = parsed
-        continue
-      }
-      const parsed = intField(raw, key === "switch_threshold")
-      if (isFieldError(parsed)) {
-        return NextResponse.json({ error: `${key}: ${parsed.error}` }, { status: 400 })
-      }
-      patch[key] = parsed
+    const fields = parsePlanPatch(body?.patch)
+    if (isFieldError(fields)) {
+      return NextResponse.json({ error: fields.error }, { status: 400 })
     }
 
-    const { data: after, error } = await gate.admin
-      .from("pricing_plans")
-      .update(patch)
-      .eq("id", planId)
-      .select("*")
-      .single()
-    if (error) return NextResponse.json({ error: error.message }, { status: 400 })
+    if (fourEyes) {
+      const created = await createChangeRequest(gate.admin, {
+        kind: "pricing_plan_update",
+        target_id: planId,
+        payload: { patch: fields },
+        reason: reason.slice(0, 500),
+        requested_by: gate.user.id,
+      })
+      if (!created.ok) return NextResponse.json({ error: created.error }, { status: created.status })
+      return NextResponse.json({ success: true, pending: true, change_request_id: created.id }, { status: 202 })
+    }
 
-    await gate.admin.from("pricing_plan_audit").insert({
-      plan_id: planId,
-      actor_id: gate.user.id,
-      action: "plan_update",
-      before_state: before,
-      after_state: after,
-    })
-    await gate.admin.from("audit_logs").insert({
-      action: "pricing_plan_update",
-      user_id: gate.user.id,
-      target_id: planId,
-      target_type: "pricing_plans",
-      metadata: { before, after },
-      severity: "warning",
-    })
-    return NextResponse.json({ success: true, plan: after })
+    const applied = await applyPlanPatch(gate.admin, gate.user.id, planId, fields)
+    if (!applied.ok) return NextResponse.json({ error: applied.error }, { status: applied.status })
+    return NextResponse.json({ success: true, plan: applied.data })
   } catch (err) {
     console.error("[api/admin/pricing PATCH]", err)
     return NextResponse.json({ error: "Erreur serveur" }, { status: 500 })
